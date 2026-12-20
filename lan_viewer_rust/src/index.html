@@ -75,6 +75,7 @@ body.zoom #view{max-width:none;flex:0 0 auto;margin:0 auto}
   <div>息屏程序窗口已保护：不会出现在下拉里，也不会被点击或发送按键；打开页面不会点亮屏幕。</div>
   <div>画质：顶部“画质”可选 流畅 / 标准 / 高清，即时生效并记住选择（默认标准）。</div>
   <div>实体鼠标：息屏后移动实体鼠标不会点亮屏幕（防误唤醒）；需要点亮时左键单击托盘 XK 图标。</div>
+  <div>后台恢复：手机切到其他应用后再回来，页面会自动重连并恢复画面。</div>
 </div>
 <div id="err"></div>
 <script>
@@ -88,7 +89,7 @@ body.zoom #view{max-width:none;flex:0 0 auto;margin:0 auto}
   var h='', target='screen';
   if(streamUrl.indexOf('/stream?h=')===0){ h=streamUrl.substring('/stream?h='.length); target='window'; }
   if(!h && streamUrl.indexOf('target=doubao')>=0){ target='screen'; }
-  var rttHist=[], lastReload=0, reloading=false, ctrlBusyUntil=0, toastTimer=null;
+  var rttHist=[], lastReload=0, reloading=false, ctrlBusyUntil=0, toastTimer=null, hiddenAt=0;
 
   function median(a){var b=a.slice().sort(function(x,y){return x-y;});return b[Math.floor(b.length/2)];}
   function toast(msg){
@@ -104,10 +105,27 @@ body.zoom #view{max-width:none;flex:0 0 auto;margin:0 auto}
     return streamUrl + (streamUrl.indexOf('?')>=0 ? '&' : '?') + 't=' + Date.now();
   }
   function reloadStream(){
+    if(document.hidden){ return; }
     reloading=true; lastReload=Date.now();
     view.src=srcWithTs();
     setTimeout(function(){ reloading=false; }, 1500);
   }
+  function resumeStream(){
+    if(document.hidden){ return; }
+    reloading=false;
+    reloadStream();
+    ping();
+  }
+  document.addEventListener('visibilitychange', function(){
+    if(document.hidden){ hiddenAt=Date.now(); return; }
+    if(!hiddenAt || Date.now()-hiddenAt>300){ hiddenAt=0; resumeStream(); }
+  });
+  window.addEventListener('pageshow', function(e){ if(e.persisted){ resumeStream(); } });
+  window.addEventListener('online', function(){ resumeStream(); });
+  window.addEventListener('blur', function(){ hiddenAt=Date.now(); });
+  window.addEventListener('focus', function(){
+    if(hiddenAt && Date.now()-hiddenAt>1000){ hiddenAt=0; resumeStream(); }
+  });
   view.onload=function(){ reloading=false; };
   view.onerror=function(){ setTimeout(reloadStream, 1200); };
   btnReconnect.onclick=function(){ reloadStream(); };
@@ -267,6 +285,7 @@ body.zoom #view{max-width:none;flex:0 0 auto;margin:0 auto}
   }
 
   async function ping(){
+    if(document.hidden){ return; }
     var t0=performance.now();
     try{
       var r=await fetch('/health?t='+Date.now(), {cache:'no-store'});
@@ -287,7 +306,7 @@ body.zoom #view{max-width:none;flex:0 0 auto;margin:0 auto}
           panel.style.display=j.control?'block':'none';
         }
       }
-      if(hasAge && bad && !reloading && Date.now()-lastReload>3000){
+      if(bad && !document.hidden && !reloading && Date.now()-lastReload>3000){
         reloadStream();
       }
       if(j.audioError){

@@ -31,7 +31,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{broadcast, mpsc};
 use tokio_stream::wrappers::{BroadcastStream, ReceiverStream};
 
-const VERSION: &str = "v4.5.0-xikan";
+const VERSION: &str = "v4.5.1-xikan";
 
 #[derive(Clone, Copy)]
 struct QualityProfile {
