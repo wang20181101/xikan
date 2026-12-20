@@ -1,0 +1,307 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>息看 · __VERSION__</title>
+<style>
+:root{color-scheme:dark}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:#0f141a;color:#e8eef5;font-family:system-ui,-apple-system,"Segoe UI","Microsoft YaHei",sans-serif}
+body{display:flex;flex-direction:column;min-height:100dvh;height:auto;overflow-x:hidden;overflow-y:auto}
+header{display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:10px 12px;border-bottom:1px solid #24303d;background:#131b24}
+button,select{min-height:44px;padding:0 13px;border-radius:10px;border:1px solid #3a4b5e;background:#1b2735;color:#e8eef5;font-size:15px;line-height:1;outline:none}
+button:active{background:#26384c}
+button.on{background:#0f3d2e;border-color:#2fbf7f;color:#d9ffe9}
+select{max-width:100%;flex:1 1 200px;min-width:140px}
+#selQuality{flex:0 0 auto;min-width:112px;max-width:230px}
+.bar{display:flex;flex-wrap:wrap;gap:8px 14px;align-items:center;padding:8px 12px;border-bottom:1px solid #24303d;background:#131b24;font-size:13px;color:#9fb1c4}
+.dot{width:10px;height:10px;border-radius:50%;background:#6b7280;display:inline-block;flex:none}
+.dot.ok{background:#22c55e}.dot.warn{background:#f59e0b}.dot.bad{background:#ef4444}
+.bar label{display:inline-flex;align-items:center;gap:6px;min-height:44px;color:#dbe6f0;font-size:14px;cursor:pointer}
+.bar input[type=checkbox]{width:18px;height:18px;margin:0;accent-color:#2fbf7f}
+#panel{display:none;padding:10px 12px 4px;border-bottom:1px solid #24303d;background:#111923}
+.row{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:8px}
+#txtInput{flex:1 1 160px;min-width:120px;min-height:44px;padding:0 10px;border-radius:10px;border:1px solid #3a4b5e;background:#0f141a;color:#e8eef5;font-size:16px;outline:none}
+.info{padding:8px 12px;font-size:12px;line-height:1.55;color:#8fa3b8;background:#111923;border-bottom:none}
+#viewWrap{flex:0 0 auto;width:100%;max-height:75dvh;min-height:120px;overflow:auto;background:#000;display:flex;align-items:flex-start;justify-content:flex-start;padding:4px;-webkit-overflow-scrolling:touch;overscroll-behavior:contain;border-bottom:1px solid #24303d}
+#view{display:block;max-width:100%;height:auto;margin:0 auto;background:#000;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
+body.zoom #viewWrap{justify-content:flex-start}
+body.zoom #view{max-width:none;flex:0 0 auto;margin:0 auto}
+#err{position:fixed;left:0;right:0;bottom:0;padding:8px 12px;background:#5a1d1d;color:#ffd9d9;font-size:13px;display:none;z-index:9}
+</style>
+</head>
+<body data-quality="__PROFILE_LEVEL__">
+<header>
+  <button id="btnScreen" class="tab__ACTIVE_SCREEN__">完整桌面</button>
+    <button id="btnZoom" class="toggle">放大适应</button>
+  <button id="btnReconnect" class="toggle">重连</button>
+  <select id="selQuality" aria-label="画质">__QUALITY_OPTIONS__</select>
+  <select id="selWin" name="h" aria-label="切换窗口">__WINDOW_OPTIONS__</select>
+</header>
+<div class="bar">
+  <span id="dot" class="dot"></span>
+  <span id="lat">延迟 -- ms</span>
+  <span id="age">帧龄 --</span>
+  <label><input id="chkCtrl" type="checkbox">启用远控（模拟键鼠）</label>
+  <label><input id="chkSound" type="checkbox">声音</label>
+</div>
+<div id="viewWrap"><img id="view" alt="屏幕画面" data-src="__STREAM_SRC__"></div>
+<div id="panel" class="panel">
+  <div class="row">
+    <input id="txtInput" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="输入文字发送到电脑">
+    <button id="btnSend">发送</button>
+  </div>
+  <div class="row">
+    <button data-key="enter">回车</button>
+    <button data-key="backspace">退格</button>
+    <button data-key="esc">Esc</button>
+    <button data-key="tab">Tab</button>
+    <button data-key="a" data-mods="ctrl">Ctrl+A全选</button>
+    <button data-ctx="right">右键点击</button>
+  </div>
+  <div class="row">
+    <button data-key="left">←</button>
+    <button data-key="up">↑</button>
+    <button data-key="down">↓</button>
+    <button data-key="right">→</button>
+    <button data-wheel="120">上滚</button>
+    <button data-wheel="-120">下滚</button>
+  </div>
+</div>
+<div id="info" class="info">
+  <div>目标：__TGT__ · 端口 __PORT__ · __VERSION__（默认只读；勾选“启用远控”后才会模拟键鼠）</div>
+  <div>手机请连同一 Wi-Fi，打开：__URLS__</div>
+  <div>息屏程序窗口已保护：不会出现在下拉里，也不会被点击或发送按键；打开页面不会点亮屏幕。</div>
+</div>
+<div id="err"></div>
+<script>
+(function(){
+  function qs(id){return document.getElementById(id);}
+  var view=qs('view'), dot=qs('dot'), latEl=qs('lat'), ageEl=qs('age'), infoEl=qs('info'),
+      selWin=qs('selWin'), chkCtrl=qs('chkCtrl'), chkSound=qs('chkSound'), panel=qs('panel'),
+      txtInput=qs('txtInput'), btnZoom=qs('btnZoom'), btnReconnect=qs('btnReconnect'),
+      btnScreen=qs('btnScreen'), errBox=qs('err'), viewWrap=qs('viewWrap'), selQuality=qs('selQuality');
+  var streamUrl=view.getAttribute('data-src');
+  var h='', target='screen';
+  if(streamUrl.indexOf('/stream?h=')===0){ h=streamUrl.substring('/stream?h='.length); target='window'; }
+  if(!h && streamUrl.indexOf('target=doubao')>=0){ target='screen'; }
+  var rttHist=[], lastReload=0, reloading=false, ctrlBusyUntil=0, toastTimer=null;
+
+  function median(a){var b=a.slice().sort(function(x,y){return x-y;});return b[Math.floor(b.length/2)];}
+  function toast(msg){
+    errBox.textContent=msg; errBox.style.display='block';
+    clearTimeout(toastTimer);
+    toastTimer=setTimeout(function(){ errBox.style.display='none'; }, 2600);
+  }
+  function tq(extra){
+    var base=h ? ('h='+encodeURIComponent(h)) : ('target='+encodeURIComponent(target));
+    return base + (extra ? ('&'+extra) : '');
+  }
+  function srcWithTs(){
+    return streamUrl + (streamUrl.indexOf('?')>=0 ? '&' : '?') + 't=' + Date.now();
+  }
+  function reloadStream(){
+    reloading=true; lastReload=Date.now();
+    view.src=srcWithTs();
+    setTimeout(function(){ reloading=false; }, 1500);
+  }
+  view.onload=function(){ reloading=false; };
+  view.onerror=function(){ setTimeout(reloadStream, 1200); };
+  btnReconnect.onclick=function(){ reloadStream(); };
+  btnScreen.onclick=function(){ if(target==='screen' && !h){ reloadStream(); return; } location.href='/'; };
+    selWin.onchange=function(){
+    if(!selWin.value){ return; }
+    location.href='?h='+encodeURIComponent(selWin.value);
+  };
+  btnZoom.onclick=function(){
+    var z=document.body.classList.toggle('zoom');
+    btnZoom.classList.toggle('on', z);
+    if(viewWrap){ viewWrap.scrollLeft=0; viewWrap.scrollTop=0; }
+    requestAnimationFrame(function(){ if(viewWrap){ viewWrap.scrollLeft=0; viewWrap.scrollTop=0; } });
+  };
+  function setQuality(level, reload){
+    fetch('/quality?level='+encodeURIComponent(level), {cache:'no-store'})
+      .then(function(r){ return r.json(); })
+      .then(function(j){
+        if(!j.ok){ toast('切换画质失败'); return; }
+        if(selQuality){ selQuality.value=String(j.level); }
+        if(reload){ reloadStream(); }
+      })
+      .catch(function(){ toast('切换画质失败'); });
+  }
+  if(selQuality){
+    var savedQ=null;
+    try{ savedQ=localStorage.getItem('xikan_quality'); }catch(e){}
+    var serverQ=parseInt(document.body.getAttribute('data-quality')||'1',10);
+    if(savedQ!==null && savedQ!=='' && parseInt(savedQ,10)!==serverQ){
+      selQuality.value=savedQ;
+      setQuality(savedQ, true);
+    }
+    selQuality.onchange=function(){
+      try{ localStorage.setItem('xikan_quality', selQuality.value); }catch(e){}
+      setQuality(selQuality.value, true);
+    };
+  }
+
+  function sendInput(params){
+    if(!chkCtrl.checked){ toast('请先勾选“启用远控（模拟键鼠）”'); return; }
+    fetch('/input?'+tq(params), {cache:'no-store'})
+      .then(function(r){ return r.json().catch(function(){ return {ok:false,error:'HTTP '+r.status}; }); })
+      .then(function(j){ if(!j.ok){ toast('操作受限：'+(j.error||'未知原因')); } })
+      .catch(function(){ toast('远控请求失败'); });
+  }
+  chkCtrl.onchange=function(){
+    ctrlBusyUntil=Date.now()+1500;
+    panel.style.display=chkCtrl.checked ? 'block' : 'none';
+    fetch('/control?on='+(chkCtrl.checked?'1':'0'), {cache:'no-store'})
+      .then(function(r){ return r.json(); })
+      .then(function(j){ if(!j.ok){ toast('切换远控失败'); } })
+      .catch(function(){ toast('切换远控失败'); });
+  };
+  function normXY(ev){
+    var r=view.getBoundingClientRect();
+    var nx=(ev.clientX-r.left)/Math.max(1,r.width);
+    var ny=(ev.clientY-r.top)/Math.max(1,r.height);
+    nx=Math.max(0,Math.min(1,nx)); ny=Math.max(0,Math.min(1,ny));
+    return {nx:nx.toFixed(4), ny:ny.toFixed(4)};
+  }
+  view.addEventListener('click', function(ev){
+    if(!chkCtrl.checked){ return; }
+    var p=normXY(ev);
+    sendInput('op=click&nx='+p.nx+'&ny='+p.ny);
+  });
+  view.addEventListener('contextmenu', function(ev){
+    if(!chkCtrl.checked){ return; }
+    ev.preventDefault();
+    var p=normXY(ev);
+    sendInput('op=click&nx='+p.nx+'&ny='+p.ny+'&btn=r');
+  });
+  view.addEventListener('wheel', function(ev){
+    if(!chkCtrl.checked){ return; }
+    ev.preventDefault();
+    var p=normXY(ev);
+    var delta=Math.round(-ev.deltaY);
+    if(delta===0){ delta=ev.deltaY<0?120:-120; }
+    delta=Math.max(-1200,Math.min(1200,delta));
+    sendInput('op=wheel&nx='+p.nx+'&ny='+p.ny+'&delta='+delta);
+  }, {passive:false});
+
+  qs('btnSend').onclick=function(){
+    var t=txtInput.value;
+    if(!t){ return; }
+    sendInput('op=text&text='+encodeURIComponent(t));
+  };
+  txtInput.addEventListener('keydown', function(ev){
+    if(ev.key==='Enter'){ ev.preventDefault(); qs('btnSend').click(); }
+  });
+  var keyBtns=document.querySelectorAll('button[data-key]');
+  for(var i=0;i<keyBtns.length;i++){
+    keyBtns[i].addEventListener('click', function(){
+      var k=this.getAttribute('data-key');
+      var mods=this.getAttribute('data-mods')||'';
+      var extra='op=key&key='+encodeURIComponent(k);
+      if(mods){ extra+='&mods='+encodeURIComponent(mods); }
+      sendInput(extra);
+    });
+  }
+  var wheelBtns=document.querySelectorAll('button[data-wheel]');
+  for(var j=0;j<wheelBtns.length;j++){
+    wheelBtns[j].addEventListener('click', function(){
+      var d=this.getAttribute('data-wheel');
+      sendInput('op=wheel&nx=0.5&ny=0.5&delta='+encodeURIComponent(d));
+    });
+  }
+  var ctxBtn=document.querySelector('button[data-ctx="right"]');
+  if(ctxBtn){
+    ctxBtn.addEventListener('click', function(){
+      sendInput('op=click&nx=0.5&ny=0.5&btn=r');
+    });
+  }
+
+  var audioCtx=null, audioSeq=-1, pumping=false;
+  chkSound.onchange=function(){
+    if(chkSound.checked){
+      try{
+        if(!audioCtx){
+          var AC=window.AudioContext||window.webkitAudioContext;
+          if(AC){ audioCtx=new AC(); }
+        }
+        if(audioCtx && audioCtx.state==='suspended'){ audioCtx.resume().catch(function(){}); }
+      }catch(e){}
+      pumpAudio();
+    }
+  };
+  async function pumpAudio(){
+    if(pumping || !chkSound.checked){ return; }
+    pumping=true;
+    var again=false;
+    try{
+      var r=await fetch('/audio?seq='+audioSeq, {cache:'no-store'});
+      if(r.status===204){
+        // no audio yet
+      } else if(r.ok){
+        var s=parseInt(r.headers.get('X-Audio-Seq')||'-1',10);
+        if(s>audioSeq || audioSeq<0){
+          audioSeq=s;
+          var buf=await r.arrayBuffer();
+          if(audioCtx){
+            if(audioCtx.state==='suspended'){ try{ await audioCtx.resume(); }catch(e){} }
+            var ab=await audioCtx.decodeAudioData(buf);
+            var src=audioCtx.createBufferSource();
+            src.buffer=ab;
+            src.connect(audioCtx.destination);
+            src.start(0);
+          }
+        } else if(s<audioSeq && s>=0){
+          audioSeq=-1;
+        }
+      }
+    }catch(e){
+      // keep quiet; try again below
+    }
+    pumping=false;
+    if(chkSound.checked){ setTimeout(pumpAudio, 250); }
+  }
+
+  async function ping(){
+    var t0=performance.now();
+    try{
+      var r=await fetch('/health?t='+Date.now(), {cache:'no-store'});
+      var j=await r.json();
+      var dt=Math.max(1, Math.round(performance.now()-t0));
+      rttHist.push(dt);
+      if(rttHist.length>5){ rttHist.shift(); }
+      var smooth=median(rttHist);
+      latEl.textContent='延迟 '+smooth+' ms';
+      var ageMs=h ? j.windowFrameAgeMs : j.screenFrameAgeMs;
+      var hasAge=(typeof ageMs==='number' && ageMs>=0 && ageMs<900000);
+      ageEl.textContent='帧龄 '+(hasAge ? (Math.round(ageMs)+' ms') : '--');
+      var bad=(!hasAge || ageMs>3000 || smooth>2500);
+      dot.className='dot '+(bad ? 'bad' : (smooth<200 ? 'ok' : 'warn'));
+      if(typeof j.control==='boolean' && Date.now()>ctrlBusyUntil){
+        if(j.control!==chkCtrl.checked){
+          chkCtrl.checked=j.control;
+          panel.style.display=j.control?'block':'none';
+        }
+      }
+      if(hasAge && bad && !reloading && Date.now()-lastReload>3000){
+        reloadStream();
+      }
+      if(j.audioError){
+        infoEl.title='音频异常：'+j.audioError;
+      } else if(j.audioInfo){
+        infoEl.title='音频：'+j.audioInfo;
+      }
+    }catch(e){
+      dot.className='dot bad';
+      latEl.textContent='连接中断';
+    }
+  }
+  reloadStream();
+  ping();
+  setInterval(ping, 1500);
+})();
+</script>
+</body>
+</html>
