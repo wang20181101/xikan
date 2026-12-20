@@ -4,6 +4,9 @@
 
 当前版本：**v4.5.0-xikan**
 
+- 项目地址：<https://github.com/wang20181101/xikan>
+- 发布包下载（Windows x64）：<https://github.com/wang20181101/xikan/releases/latest>（下载 `xikan_v4.5.0-windows-x64.zip`，解压后双击 `deploy.bat`）
+
 ## 一键部署
 
 把 `deploy.bat`、`deploy.ps1`、`xikan.exe`、`xikan.ico` 放在同一目录，双击 **`deploy.bat`** 即可（会自动请求管理员权限）：
