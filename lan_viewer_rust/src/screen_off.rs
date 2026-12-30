@@ -13,6 +13,8 @@ use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::config;
+
 use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
     DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SOURCE_DEVICE_NAME,
@@ -54,6 +56,12 @@ const RID_INPUT: u32 = 0x10000003;
 const RIDI_DEVICE_NAME: u32 = 0x20000007;
 const MOD_CONTROL: u32 = 0x0002;
 const MOD_ALT: u32 = 0x0001;
+const MOD_SHIFT: u32 = 0x0004;
+const MOD_WIN: u32 = 0x0008;
+/// 设置窗口保存后通知托盘线程重新注册热键
+const WM_APP_RELOAD_HOTKEY: u32 = 0x8001;
+/// 再次双击图标时，通知已在运行的实例打开设置窗口
+const WM_APP_OPEN_SETTINGS: u32 = 0x8002;
 const MF_STRING: u32 = 0x0000;
 const MF_SEPARATOR: u32 = 0x0800;
 const MF_GRAYED: u32 = 0x0001;
@@ -235,6 +243,8 @@ unsafe extern "system" {
     fn PostQuitMessage(code: i32);
     fn PostMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> i32;
     fn DestroyWindow(hwnd: isize) -> i32;
+    fn FindWindowW(class: *const u16, title: *const u16) -> isize;
+    fn LockWorkStation() -> i32;
     fn RegisterHotKey(hwnd: isize, id: i32, mods: u32, vk: u32) -> i32;
     fn UnregisterHotKey(hwnd: isize, id: i32) -> i32;
     fn GetRawInputData(
@@ -1438,6 +1448,15 @@ impl Engine {
             if has_physical {
                 logf(&format!("WAKE_OK {} displays={}", describe_topology(&active), describe_displays()));
                 IS_OFF.store(false, Ordering::Relaxed);
+                if config::get().require_login_on_wake {
+                    let ok = unsafe { LockWorkStation() };
+                    logf(&format!(
+                        "WAKE_LOCK on=True ok={}",
+                        if ok != 0 { "True" } else { "False" }
+                    ));
+                } else {
+                    logf("WAKE_LOCK on=False direct-to-desktop");
+                }
                 trim_working_set();
             } else {
                 logf(&format!("ERR wake physical not active; keeping virtual: {}", describe_topology(&active)));
@@ -1564,7 +1583,9 @@ fn worker_thread() {
         let now = unsafe { GetTickCount64() };
         if now.saturating_sub(eng.last_session_check) >= 500 {
             eng.last_session_check = now;
-            session_guard_logoff();
+            if config::get().shadow_logoff {
+                session_guard_logoff();
+            }
         }
         if IS_OFF.load(Ordering::Relaxed) && wr == 258 {
             eng.watchdog();
@@ -1692,6 +1713,62 @@ fn tray_notify_delete(hwnd: isize) {
     }
 }
 
+fn hotkey_mods(h: &config::Hotkey) -> u32 {
+    let mut m = 0u32;
+    if h.ctrl {
+        m |= MOD_CONTROL;
+    }
+    if h.alt {
+        m |= MOD_ALT;
+    }
+    if h.shift {
+        m |= MOD_SHIFT;
+    }
+    if h.win {
+        m |= MOD_WIN;
+    }
+    m
+}
+
+fn hotkey_vk(h: &config::Hotkey) -> u32 {
+    let ch = h.key.trim().chars().next().unwrap_or('Q');
+    ch.to_ascii_uppercase() as u32
+}
+
+fn register_hotkey(hwnd: isize) -> bool {
+    unsafe {
+        UnregisterHotKey(hwnd, WM_HOTKEY_ID as i32);
+    }
+    let cfg = config::get();
+    let ok = unsafe { RegisterHotKey(hwnd, WM_HOTKEY_ID as i32, hotkey_mods(&cfg.hotkey), hotkey_vk(&cfg.hotkey)) };
+    logf(&format!(
+        "HOTKEY_REGISTER ok={} combo={}",
+        if ok != 0 { "True" } else { "False" },
+        cfg.hotkey.label()
+    ));
+    ok != 0
+}
+
+/// 设置保存后由设置窗口调用：让托盘线程立刻按新快捷键重新注册
+pub fn reload_hotkey() {
+    let h = TRAY_HWND.load(Ordering::Relaxed);
+    if h != 0 {
+        unsafe { PostMessageW(h, WM_APP_RELOAD_HOTKEY, 0, 0) };
+    }
+}
+
+/// 已在运行时再双击图标：让正在运行的实例把自己的设置窗口调到前台
+pub fn request_open_settings() -> bool {
+    unsafe {
+        let cls = wide("XikanTrayWindowClass");
+        let h = FindWindowW(cls.as_ptr(), std::ptr::null());
+        if h == 0 {
+            return false;
+        }
+        PostMessageW(h, WM_APP_OPEN_SETTINGS, 0, 0) != 0
+    }
+}
+
 fn show_tray_menu(hwnd: isize) {
     unsafe {
         let menu = CreatePopupMenu();
@@ -1699,14 +1776,17 @@ fn show_tray_menu(hwnd: isize) {
             return;
         }
         let off = IS_OFF.load(Ordering::Relaxed);
-        let s1 = wide("息屏 (Ctrl+Alt+Q)");
+        let s1 = wide(&format!("息屏 ({})", config::get().hotkey.label()));
         let s2 = wide("恢复屏幕");
         let s3 = wide("打开看屏页面");
         let s4 = wide("退出息看");
+        let s5 = wide("设置…");
         AppendMenuW(menu, MF_STRING | if off { MF_GRAYED } else { 0 }, 1, s1.as_ptr());
         AppendMenuW(menu, MF_STRING | if off { 0 } else { MF_GRAYED }, 2, s2.as_ptr());
         AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+        AppendMenuW(menu, MF_STRING, 5, s5.as_ptr());
         AppendMenuW(menu, MF_STRING, 3, s3.as_ptr());
+        AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
         AppendMenuW(menu, MF_STRING, 4, s4.as_ptr());
         let mut pt = Point::default();
         GetCursorPos(&mut pt);
@@ -1750,7 +1830,7 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wparam: usize, lparam:
                         }
                     }
                 }
-                if IS_OFF.load(Ordering::Relaxed) && !blocked {
+                if IS_OFF.load(Ordering::Relaxed) && !blocked && config::get().allow_physical_wake {
                     logf(&format!("RAW_WAKE_INPUT '{}'", name));
                     request_wake(&format!("physical-raw-input '{}'", name));
                 }
@@ -1758,8 +1838,17 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wparam: usize, lparam:
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         }
         if msg == WM_HOTKEY {
-            logf("HOTKEY_CTRL_ALT_Q");
+            logf(&format!("HOTKEY_PRESSED {}", config::get().hotkey.label()));
             request_off();
+            return 0;
+        }
+        if msg == WM_APP_RELOAD_HOTKEY {
+            register_hotkey(hwnd);
+            return 0;
+        }
+        if msg == WM_APP_OPEN_SETTINGS {
+            logf("OPEN_SETTINGS request");
+            crate::settings::open();
             return 0;
         }
         if msg == WM_TRAY {
@@ -1777,6 +1866,7 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wparam: usize, lparam:
                 2 => request_wake("tray-menu"),
                 3 => open_browser(),
                 4 => request_exit(),
+                5 => crate::settings::open(),
                 _ => {}
             }
             return 0;
@@ -1872,8 +1962,8 @@ fn tray_thread() {
             std::mem::size_of::<RawInputDevice>() as u32,
         );
         logf(&format!("DAEMON rawInputRegister={} err={}", if raw_ok != 0 { "True" } else { "False" }, GetLastError()));
-        let hok = RegisterHotKey(hwnd, WM_HOTKEY_ID as i32, MOD_CONTROL | MOD_ALT, 'Q' as u32);
-        logf(&format!("HOTKEY_REGISTER ok={}", if hok != 0 { "True" } else { "False" }));
+        let hok = register_hotkey(hwnd);
+        let _ = hok;
         tray_notify_add(hwnd);
         let mut msg: Msg = std::mem::zeroed();
         while GetMessageW(&mut msg, 0, 0, 0) > 0 {

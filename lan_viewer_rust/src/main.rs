@@ -1,10 +1,12 @@
 #![windows_subsystem = "windows"]
 
 mod audio;
+mod config;
 mod dxgi_capture;
 mod fast_capture;
 mod screen_capture;
 mod screen_off;
+mod settings;
 mod win;
 mod window_capture;
 
@@ -31,7 +33,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{broadcast, mpsc};
 use tokio_stream::wrappers::{BroadcastStream, ReceiverStream};
 
-const VERSION: &str = "v4.5.1-xikan";
+pub const VERSION: &str = "v4.5.5-xikan";
 
 #[derive(Clone, Copy)]
 struct QualityProfile {
@@ -1089,7 +1091,9 @@ async fn lan_only(
 
 #[tokio::main]
 async fn main() {
-    let mut port: u16 = 9000;
+    config::ensure_file();
+    let app_cfg = config::get();
+    let mut port: u16 = app_cfg.port;
     let mut profile_arg: Option<u32> = None;
     let mut interval_arg: Option<u32> = None;
     let mut width_arg: Option<u32> = None;
@@ -1136,10 +1140,10 @@ async fn main() {
             _ => i += 1,
         }
     }
-    // 未指定 --profile 时默认“标准”档；旧参数仅在显式传入时覆盖。
+    // 未指定 --profile 时用设置里的画质档位；旧参数仅在显式传入时覆盖。
     let initial_profile = match profile_arg {
         Some(level) => profile_index(level),
-        None => 1,
+        None => profile_index(app_cfg.quality as u32),
     };
     let p0 = QUALITY_PROFILES[initial_profile];
     let profile_level = p0.level;
@@ -1151,8 +1155,13 @@ async fn main() {
     }
     let daemon_mode = args.iter().any(|a| a == "--daemon");
     let enable_screen_off = !args.iter().any(|a| a == "--no-screen-off");
+    let want_settings = app_cfg.open_settings_on_launch || args.iter().any(|a| a == "--settings");
     if enable_screen_off && !daemon_mode && screen_off::is_running() {
-        eprintln!("[xikan] already running; tray icon is in the notification area (Ctrl+Alt+Q = screen off)");
+        // 已在运行：不再起第二个服务，需要设置时把在跑那一个的设置窗口调到前台
+        if want_settings {
+            screen_off::request_open_settings();
+        }
+        eprintln!("[xikan] already running; tray icon is in the notification area");
         return;
     }
     let (tx_screen, _) = broadcast::channel::<Arc<Frame>>(8);
@@ -1167,7 +1176,7 @@ async fn main() {
         screen_size: RwLock::new("0x0".to_string()),
         tx_screen,
         tx_doubao,
-        control: AtomicBool::new(false),
+        control: AtomicBool::new(app_cfg.allow_remote_input),
         audio: audio.clone(),
         port,
         urls: build_urls(port),
@@ -1220,7 +1229,14 @@ async fn main() {
                 screen_off::open_browser();
             });
         } else {
-            eprintln!("[xikan] tray ready: right-click the XK icon for menu, Ctrl+Alt+Q to screen off (add --open to open the page)");
+            let label = config::get().hotkey.label();
+            eprintln!("[xikan] tray ready: right-click the XK icon for menu, {label} to screen off");
+        }
+        if want_settings {
+            std::thread::spawn(|| {
+                std::thread::sleep(Duration::from_millis(500));
+                settings::open();
+            });
         }
     }
     if let Err(e) = axum::serve(
