@@ -2,10 +2,20 @@
 
 **Windows 局域网看屏 + 一键息屏一体工具**：Rust 实现，手机浏览器直接看电脑画面，默认只读，勾选“启用远控”后才模拟键鼠。息屏和看屏已整合到同一个程序 `xikan.exe`，右下角蓝色 **XK** 托盘图标，左键息屏/唤醒，右键菜单。
 
-当前版本：**v4.5.1-xikan**
+当前版本：**v4.5.2-xikan**
 
 - 项目地址：<https://github.com/wang20181101/xikan>
-- 发布包下载（Windows x64）：<https://github.com/wang20181101/xikan/releases/latest>（下载 `xikan_v4.5.1-windows-x64.zip`，解压后双击 `deploy.bat`）
+- 发布包下载（Windows x64）：<https://github.com/wang20181101/xikan/releases/latest>（下载 `xikan_v4.5.2-windows-x64.zip`，解压后双击 `deploy.bat`）
+
+## 息屏前置：独立虚拟显示驱动
+
+v4.5.2 起息屏不再依赖任何远程软件：把桌面拓扑切到一块独立虚拟显示器上，物理屏真正断开，唤醒再切回。
+
+1. 装驱动（管理员）：从官方仓库 <https://github.com/VirtualDrivers/Virtual-Display-Driver> 取 `VirtualDisplayDriver-x64.Driver.Only.zip`，解压后执行 `pnputil /add-driver MttVDD.inf /install`，再添加 `Root\MttVDD` 设备（设备管理器「添加过时硬件」或 SetupAPI 脚本）。
+2. 放配置：把仓库根目录的 `vdd_settings.xml` 复制到 `C:\VirtualDisplayDriver\`（12 档常见分辨率，含 1920×1200、2560×1440、3840×2160）。
+3. 重启设备：`pnputil /restart-device "ROOT\VIRTUAL_DISPLAY_DRIVER\0000"`。
+
+分辨率不写死：每次息屏前读取主屏真实尺寸，把虚拟屏设成同尺寸；主屏档位不在配置里时选不超过主屏的最大一档，换电脑换显示器都不用改代码。
 
 ## 一键部署
 
@@ -86,7 +96,7 @@ DXGI GPU 抓屏耗时约 4–5 ms；空闲无人观看时按需休眠，不抓�
 - 显卡驱动不支持 DXGI、虚拟显示器异常时，自动回退 **GDI BitBlt**（仍然是零拷贝 DIB），程序不会启动失败。
 - JPEG 编码使用 CPU 的 `jpeg-encoder`（带 AVX2 指令运行时检测与回退），不需要 CUDA、独显或特定硬件编码器。
 - 系统要求：Windows 10/11 x64。低配 CPU 或 GDI 回退机器建议用“流畅”档。
-- 当前已在 Windows 11 + GameViewer 虚拟显示器（1920×1200）实测 DXGI 抓屏、息屏和看屏。
+- 当前已在 Windows 11 + Virtual Display Driver 虚拟显示器（1920×1200）实测 DXGI 抓屏、息屏和看屏。
 
 ## 访问与接口
 
@@ -141,11 +151,13 @@ cargo build --release
 | `lan_viewer_rust/src/index.html` | 手机看屏页 |
 | `lan_viewer_rust/src/dxgi_capture.rs` | DXGI Desktop Duplication GPU 抓屏 |
 | `lan_viewer_rust/src/screen_capture.rs` | DXGI → GDI 自动回退 |
-| `lan_viewer_rust/src/screen_off.rs` | 息屏守护、托盘、UU 防冲突补丁、raw input、热键 |
+| `lan_viewer_rust/src/screen_off.rs` | 息屏守护、托盘、独立虚拟屏拓扑切换、分辨率自适应、raw input、热键 |
 | `lan_viewer_rust/src/win.rs` | 窗口枚举、cloaked 过滤、远控输入保护 |
 | `lan_viewer_rust/assets/xikan.ico` | 蓝色 XK 图标 |
 
 ## 版本记录
+
+- **v4.5.2-xikan**：息屏彻底脱离网易 UU，改用独立 Virtual Display Driver + 系统标准显示拓扑切换，删除全部 UU 私有 IOCTL 与进程内存补丁（screen_off.rs 从 2265 行减到约 1700 行）；修复启动摘除虚拟屏后取到失效显示路径、导致息屏回滚「只抖一下」的问题；虚拟屏分辨率改为按主屏自适应并扩到 12 档；平时虚拟屏不占桌面，唤醒后自动退出；新增本机实测说明。
 
 - **v4.5.1-xikan**：修复手机 Edge 与豆包聊天后从后台切回看屏页黑屏、帧龄显示 `--` 的问题；新增 `visibilitychange` / `pageshow` / 聚焦 / 联网恢复自动重连，并在无有效帧龄时也触发自动重连；页面下方说明与 README 同步更新。
 - **v4.5.0-xikan**：新增流畅/标准/高清三档画质并支持页面选择持久化；标准档升级 1440 宽 / 质量 68 / 4:4:4 / 50 ms；静态画面停止重复推流并保留 2 秒保活，降低手机端帧龄和排队；新增 `deploy.bat` + `deploy.ps1` 一键部署并自动修复防火墙/旧任务/快捷方式；更新说明。

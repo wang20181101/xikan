@@ -2,13 +2,13 @@
 //!
 //! Port of the previous native screen-off daemon into the viewer binary so
 //! a single process owns: virtual-display screen-off, physical input wake,
-//! tray icon (blue XK), Ctrl+Alt+Q, UU display-API guard, shadow-session
+//! tray icon (blue XK), Ctrl+Alt+Q, independent virtual-display topology switch, shadow-session
 //! cleanup, and the named CLI events.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::ffi::c_void;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU16, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU16, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -21,8 +21,7 @@ use windows::Win32::Devices::Display::{
 };
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Shell::{
-    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, NOTIFY_ICON_DATA_FLAGS,
-    Shell_NotifyIconW,
+    NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, NOTIFY_ICON_DATA_FLAGS, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::HICON;
 
@@ -38,13 +37,8 @@ const SDC_TOPOLOGY_INTERNAL: u32 = 0x1;
 const SDC_TOPOLOGY_EXTEND: u32 = 0x4;
 const APPLY_FLAGS: u32 = SDC_APPLY | SDC_USE_SUPPLIED | SDC_ALLOW_CHANGES;
 
-const IDD_INDEX: u32 = 0;
-const VIRTUAL_WIDTH: u32 = 1920;
-const VIRTUAL_HEIGHT: u32 = 1200;
-const VIRTUAL_SYNC: u32 = 60;
-const IOCTL_PLUG_IN: u32 = 0x30C004;
-const IOCTL_PLUG_OUT: u32 = 0x30C008;
-const IOCTL_UPDATE_MODES: u32 = 0x30C00C;
+/// 独立虚拟显示器的适配器名（第三方已签名 IDD 驱动，常驻存在，不需要插拔）。
+const VIRTUAL_ADAPTER_NAME: &str = "Virtual Display Driver";
 
 const WM_HOTKEY: u32 = 0x0312;
 const WM_INPUT: u32 = 0x00FF;
@@ -287,6 +281,14 @@ unsafe extern "system" {
         dd: *mut DisplayDeviceW,
         flags: u32,
     ) -> i32;
+    fn EnumDisplaySettingsW(device: *const u16, mode: i32, dm: *mut DevModeW) -> i32;
+    fn ChangeDisplaySettingsExW(
+        device: *const u16,
+        dm: *mut DevModeW,
+        hwnd: isize,
+        flags: u32,
+        param: *const c_void,
+    ) -> i32;
     fn RegisterWindowMessageW(name: *const u16) -> u32;
 }
 
@@ -508,6 +510,138 @@ struct Topology {
     modes: Vec<DISPLAYCONFIG_MODE_INFO>,
 }
 
+// 分辨率自适应相关：DEVMODEW 与 ChangeDisplaySettingsEx
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DevModeW {
+    dm_device_name: [u16; 32],
+    dm_spec_version: u16,
+    dm_driver_version: u16,
+    dm_size: u16,
+    dm_driver_extra: u16,
+    dm_fields: u32,
+    dm_position_x: i32,
+    dm_position_y: i32,
+    dm_display_orientation: u32,
+    dm_display_fixed_output: u32,
+    dm_color: i16,
+    dm_duplex: i16,
+    dm_y_resolution: i16,
+    dm_tto_option: i16,
+    dm_collate: i16,
+    dm_form_name: [u16; 32],
+    dm_log_pixels: u16,
+    dm_bits_per_pel: u32,
+    dm_pels_width: u32,
+    dm_pels_height: u32,
+    dm_display_flags: u32,
+    dm_display_frequency: u32,
+    dm_icm_method: u32,
+    dm_icm_intent: u32,
+    dm_media_type: u32,
+    dm_dither_type: u32,
+    dm_reserved1: u32,
+    dm_reserved2: u32,
+    dm_panning_width: u32,
+    dm_panning_height: u32,
+}
+
+const ENUM_CURRENT_SETTINGS: i32 = -1;
+const CDS_UPDATEREGISTRY: u32 = 0x0000_0001;
+const DM_BITSPERPEL: u32 = 0x0004_0000;
+const DM_PELSWIDTH: u32 = 0x0008_0000;
+const DM_PELSHEIGHT: u32 = 0x0010_0000;
+const DM_DISPLAYFREQUENCY: u32 = 0x0040_0000;
+
+fn new_devmode() -> DevModeW {
+    let mut dm: DevModeW = unsafe { std::mem::zeroed() };
+    dm.dm_size = std::mem::size_of::<DevModeW>() as u16;
+    dm
+}
+
+/// 枚举某显示设备的全部 32 位模式
+fn display_modes(gdi: &str) -> Vec<(u32, u32, u32)> {
+    let w = wide(gdi);
+    let mut out: Vec<(u32, u32, u32)> = Vec::new();
+    let mut i: i32 = 0;
+    loop {
+        let mut dm = new_devmode();
+        let ok = unsafe { EnumDisplaySettingsW(w.as_ptr(), i, &mut dm) };
+        if ok == 0 {
+            break;
+        }
+        if dm.dm_bits_per_pel == 32 {
+            let t = (dm.dm_pels_width, dm.dm_pels_height, dm.dm_display_frequency);
+            if !out.contains(&t) {
+                out.push(t);
+            }
+        }
+        i += 1;
+        if i > 800 {
+            break;
+        }
+    }
+    out
+}
+
+fn current_display_mode(gdi: &str) -> Option<(u32, u32, u32)> {
+    let w = wide(gdi);
+    let mut dm = new_devmode();
+    let ok = unsafe { EnumDisplaySettingsW(w.as_ptr(), ENUM_CURRENT_SETTINGS, &mut dm) };
+    if ok == 0 {
+        return None;
+    }
+    Some((dm.dm_pels_width, dm.dm_pels_height, dm.dm_display_frequency))
+}
+
+/// 让 Windows 自己算 timing，切换单块屏的分辨率
+fn apply_display_mode(gdi: &str, width: u32, height: u32, hz: u32) -> i32 {
+    let w = wide(gdi);
+    let mut dm = new_devmode();
+    if unsafe { EnumDisplaySettingsW(w.as_ptr(), ENUM_CURRENT_SETTINGS, &mut dm) } == 0 {
+        return -999;
+    }
+    dm.dm_pels_width = width;
+    dm.dm_pels_height = height;
+    dm.dm_display_frequency = hz;
+    dm.dm_bits_per_pel = 32;
+    dm.dm_fields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY | DM_BITSPERPEL;
+    unsafe { ChangeDisplaySettingsExW(w.as_ptr(), &mut dm, 0, CDS_UPDATEREGISTRY, std::ptr::null()) }
+}
+
+/// 取物理屏（排除虚拟屏）里面积最大的那块的分辨率，作为虚拟屏的适配目标
+fn physical_source_size(t: &Topology, vdd: &[String]) -> Option<(u32, u32)> {
+    let mut best: Option<(u32, u32)> = None;
+    for p in &t.paths {
+        if vdd.iter().any(|n| n == &source_gdi_name(p)) {
+            continue;
+        }
+        for m in &t.modes {
+            unsafe {
+                if m.infoType.0 == 1
+                    && m.id == p.sourceInfo.id
+                    && m.adapterId.LowPart == p.sourceInfo.adapterId.LowPart
+                    && m.adapterId.HighPart == p.sourceInfo.adapterId.HighPart
+                {
+                    let w = m.Anonymous.sourceMode.width;
+                    let h = m.Anonymous.sourceMode.height;
+                    if w > 0 && h > 0 {
+                        let area = w as u64 * h as u64;
+                        let better = match best {
+                            Some((bw, bh)) => area > bw as u64 * bh as u64,
+                            None => true,
+                        };
+                        if better {
+                            best = Some((w, h));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    best
+}
+
 unsafe fn qdc_flags(flags: u32) -> QUERY_DISPLAY_CONFIG_FLAGS {
     QUERY_DISPLAY_CONFIG_FLAGS(flags)
 }
@@ -618,7 +752,7 @@ fn describe_displays() -> String {
                 break;
             }
             let ds = from_wide(&dd.device_string);
-            if (dd.state_flags & 1) != 0 || ds.to_lowercase().contains("gameviewer") {
+            if (dd.state_flags & 1) != 0 || ds.to_lowercase().contains("virtual display driver") {
                 s.push_str(&format!(
                     "{} [{}] flags=0x{:X}; ",
                     from_wide(&dd.device_name),
@@ -677,474 +811,12 @@ fn active_virtual_names(gv_names: &[String]) -> Vec<String> {
     out
 }
 
-// ---------------- IDD driver ----------------
-
-unsafe fn open_idd() -> (isize, i32) {
-    let path = wide("\\\\?\\ROOT#DISPLAY#0000#{c5710012-f569-4079-8414-564ab6328347}");
-    let h = CreateFileW(
-        path.as_ptr(),
-        0x80000000 | 0x40000000,
-        1 | 2,
-        std::ptr::null(),
-        3, // OPEN_EXISTING
-        0,
-        0,
-    );
-    let err = GetLastError() as i32;
-    (h, err)
-}
-
-fn idd_plug_in(index: i32, g: Guid) -> i32 {
-    unsafe {
-        let (h, err) = open_idd();
-        if h == -1 || h == 0 {
-            return if err == 0 { 5 } else { err };
-        }
-        let mut buf = [0u8; 24];
-        buf[0..4].copy_from_slice(&index.to_le_bytes());
-        let gb: [u8; 16] = std::slice::from_raw_parts(&g as *const Guid as *const u8, 16)
-            .try_into()
-            .unwrap_or([0; 16]);
-        buf[8..24].copy_from_slice(&gb);
-        let mut ret: u32 = 0;
-        let ok = device_io_control(h, IOCTL_PLUG_IN, buf.as_ptr() as *const c_void, 24, std::ptr::null_mut(), 0, &mut ret, std::ptr::null_mut());
-        let rc = if ok != 0 { 0 } else { GetLastError() as i32 };
-        CloseHandle(h);
-        rc
-    }
-}
-
-fn idd_plug_out(index: u32) -> i32 {
-    unsafe {
-        let (h, err) = open_idd();
-        if h == -1 || h == 0 {
-            return if err == 0 { 5 } else { err };
-        }
-        let buf = index;
-        let mut ret: u32 = 0;
-        let ok = device_io_control(h, IOCTL_PLUG_OUT, &buf as *const u32 as *const c_void, 4, std::ptr::null_mut(), 0, &mut ret, std::ptr::null_mut());
-        let rc = if ok != 0 { 0 } else { GetLastError() as i32 };
-        CloseHandle(h);
-        rc
-    }
-}
-
-fn idd_update_modes(index: u32, width: u32, height: u32, sync: u32) -> i32 {
-    unsafe {
-        let (h, err) = open_idd();
-        if h == -1 || h == 0 {
-            return if err == 0 { 5 } else { err };
-        }
-        let buf: [u32; 5] = [index, 1, width, height, sync];
-        let mut ret: u32 = 0;
-        let ok = device_io_control(h, IOCTL_UPDATE_MODES, buf.as_ptr() as *const c_void, 20, std::ptr::null_mut(), 0, &mut ret, std::ptr::null_mut());
-        let rc = if ok != 0 { 0 } else { GetLastError() as i32 };
-        CloseHandle(h);
-        rc
-    }
-}
-
-fn new_guid() -> Guid {
-    static CTR: AtomicU64 = AtomicU64::new(1);
-    let seed = unsafe {
-        let mut q: i64 = 0;
-        QueryPerformanceCounter(&mut q);
-        (q as u64) ^ GetTickCount64().rotate_left(17) ^ CTR.fetch_add(1, Ordering::Relaxed)
-    };
-    let mut g = Guid {
-        data1: seed as u32,
-        data2: (seed >> 32) as u16,
-        data3: ((seed >> 48) as u16 & 0x0FFF) | 0x4000,
-        data4: [0; 8],
-    };
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos() as u64;
-    g.data4 = now.to_le_bytes();
-    g.data4[0] = (g.data4[0] & 0x3F) | 0x80;
-    g
-}
-
-// ---------------- UU display API guard ----------------
-
-struct PatchInfo {
-    handle: isize,
-    stub: usize,
-    slots: Vec<(usize, usize)>,
-}
-
-fn guard_patches() -> &'static Mutex<HashMap<u32, PatchInfo>> {
-    static P: OnceLock<Mutex<HashMap<u32, PatchInfo>>> = OnceLock::new();
-    P.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn read_remote(h: isize, addr: usize, out: &mut [u8]) -> bool {
-    unsafe {
-        let mut n = 0usize;
-        ReadProcessMemory(h, addr as *const c_void, out.as_mut_ptr() as *mut c_void, out.len(), &mut n) != 0 && n == out.len()
-    }
-}
-
-fn write_remote(h: isize, addr: usize, data: &[u8]) -> bool {
-    unsafe {
-        let mut n = 0usize;
-        WriteProcessMemory(h, addr as *mut c_void, data.as_ptr() as *const c_void, data.len(), &mut n) != 0 && n == data.len()
-    }
-}
-
-fn write_slot_remote(h: isize, addr: usize, data: &[u8]) -> bool {
-    unsafe {
-        let page = addr & !0xFFFusize;
-        let mut old_prot: u32 = 0;
-        if VirtualProtectEx(h, page as *mut c_void, 0x1000, 0x04, &mut old_prot) == 0 {
-            logf(&format!("UU_GUARD_WRITE_ERR vprotect err={}", GetLastError()));
-            return false;
-        }
-        let ok = write_remote(h, addr, data);
-        if !ok {
-            logf(&format!("UU_GUARD_WRITE_ERR write err={}", GetLastError()));
-        }
-        let mut dummy = 0u32;
-        VirtualProtectEx(h, page as *mut c_void, 0x1000, old_prot, &mut dummy);
-        ok
-    }
-}
-
-fn read_remote_ansi(h: isize, addr: usize, max_len: usize) -> String {
-    let mut buf = vec![0u8; max_len];
-    if read_remote(h, addr, &mut buf) {
-        let z = buf.iter().position(|&b| b == 0).unwrap_or(max_len);
-        String::from_utf8_lossy(&buf[..z]).to_string()
-    } else {
-        String::new()
-    }
-}
-
-fn remote_module_base(pid: u32) -> usize {
-    remote_module_base_named(pid, "GameViewerServer.exe")
-}
-
-fn remote_module_base_named(pid: u32, name: &str) -> usize {
-    unsafe {
-        let snap = CreateToolhelp32Snapshot(0x8 | 0x10, pid);
-        if snap == -1 {
-            return 0;
-        }
-        let mut me: ModuleEntry32W = std::mem::zeroed();
-        me.dw_size = std::mem::size_of::<ModuleEntry32W>() as u32;
-        let mut base = 0usize;
-        if Module32FirstW(snap, &mut me) != 0 {
-            loop {
-                if from_wide(&me.sz_module).eq_ignore_ascii_case(name) {
-                    base = me.mod_base_addr as usize;
-                    break;
-                }
-                me.dw_size = std::mem::size_of::<ModuleEntry32W>() as u32;
-                if Module32NextW(snap, &mut me) == 0 {
-                    break;
-                }
-            }
-        }
-        CloseHandle(snap);
-        base
-    }
-}
-
-fn resolve_remote_export(h: isize, pid: u32, dll: &str, fn_name: &str) -> Option<usize> {
-    unsafe {
-        let base = remote_module_base_named(pid, dll);
-        if base == 0 {
-            return None;
-        }
-        let mut hdr = [0u8; 0x400];
-        if !read_remote(h, base, &mut hdr) {
-            return None;
-        }
-        let pe = u32::from_le_bytes(hdr[0x3C..0x40].try_into().unwrap()) as usize;
-        if pe == 0 || pe + 0x180 >= hdr.len() {
-            return None;
-        }
-        let magic = u16::from_le_bytes(hdr[pe + 24..pe + 26].try_into().unwrap());
-        let dd = pe + 24 + if magic == 0x20B { 112 } else { 96 };
-        let exp_rva = u32::from_le_bytes(hdr[dd..dd + 4].try_into().unwrap()) as usize;
-        if exp_rva == 0 {
-            return None;
-        }
-        let mut exp = [0u8; 40];
-        if !read_remote(h, base + exp_rva, &mut exp) {
-            return None;
-        }
-        let n_funcs = u32::from_le_bytes(exp[0x14..0x18].try_into().unwrap()) as usize;
-        let n_names = u32::from_le_bytes(exp[0x18..0x1C].try_into().unwrap()) as usize;
-        let af = u32::from_le_bytes(exp[0x1C..0x20].try_into().unwrap()) as usize;
-        let an = u32::from_le_bytes(exp[0x20..0x24].try_into().unwrap()) as usize;
-        let ao = u32::from_le_bytes(exp[0x24..0x28].try_into().unwrap()) as usize;
-        for i in 0..n_names.min(8192) {
-            let mut nb = [0u8; 4];
-            if !read_remote(h, base + an + i * 4, &mut nb) {
-                break;
-            }
-            let nrva = u32::from_le_bytes(nb) as usize;
-            let nm = read_remote_ansi(h, base + nrva, 64);
-            if nm == fn_name {
-                let mut ob = [0u8; 2];
-                if !read_remote(h, base + ao + i * 2, &mut ob) {
-                    return None;
-                }
-                let ord = u16::from_le_bytes(ob) as usize;
-                if ord >= n_funcs {
-                    return None;
-                }
-                let mut fb = [0u8; 4];
-                if !read_remote(h, base + af + ord * 4, &mut fb) {
-                    return None;
-                }
-                let frva = u32::from_le_bytes(fb) as usize;
-                if frva != 0 {
-                    return Some(base + frva);
-                }
-            }
-        }
-        None
-    }
-}
-
-fn patch_process(pid: u32) -> bool {
-    let targets = ["SetDisplayConfig", "ChangeDisplaySettingsExW", "DisplayConfigSetDeviceInfo"];
-    unsafe {
-        let h = OpenProcess(0x0008 | 0x0010 | 0x0020 | 0x0400, 0, pid);
-        if h == 0 {
-            logf(&format!("UU_GUARD_PATCH_ERR pid={pid} OpenProcess err={}", GetLastError()));
-            return false;
-        }
-        let base = remote_module_base(pid);
-        if base == 0 {
-            logf(&format!("UU_GUARD_MODULE_ERR pid={pid} err={}", GetLastError()));
-            CloseHandle(h);
-            return false;
-        }
-        let mut hdr = [0u8; 0x600];
-        if !read_remote(h, base, &mut hdr) {
-            logf(&format!("UU_GUARD_READHDR_ERR pid={pid} err={}", GetLastError()));
-            CloseHandle(h);
-            return false;
-        }
-        let pe = u32::from_le_bytes(hdr[0x3C..0x40].try_into().unwrap()) as usize;
-        if pe == 0 || pe + 0x200 >= hdr.len() {
-            logf(&format!("UU_GUARD_PE_ERR pid={pid} pe=0x{pe:X}"));
-            CloseHandle(h);
-            return false;
-        }
-        let magic = u16::from_le_bytes(hdr[pe + 24..pe + 26].try_into().unwrap());
-        let dd = pe + 24 + if magic == 0x20B { 112 } else { 96 };
-        if dd + 12 > hdr.len() {
-            CloseHandle(h);
-            return false;
-        }
-        let import_rva = u32::from_le_bytes(hdr[dd + 8..dd + 12].try_into().unwrap()) as usize;
-        if import_rva == 0 {
-            logf(&format!("UU_GUARD_NOIMPORT pid={pid} magic=0x{magic:X}"));
-            CloseHandle(h);
-            return false;
-        }
-        let mut stub: usize = 0;
-        let mut slots: Vec<(usize, usize)> = Vec::new();
-        for di in 0..4096usize {
-            let mut desc = [0u8; 20];
-            if !read_remote(h, base + import_rva + di * 20, &mut desc) {
-                break;
-            }
-            if desc.iter().all(|&b| b == 0) {
-                break;
-            }
-            let orig_thunk = u32::from_le_bytes(desc[0..4].try_into().unwrap()) as usize;
-            let name_rva = u32::from_le_bytes(desc[12..16].try_into().unwrap()) as usize;
-            let first_thunk = u32::from_le_bytes(desc[16..20].try_into().unwrap()) as usize;
-            if name_rva == 0 || first_thunk == 0 {
-                continue;
-            }
-            let dll = read_remote_ansi(h, base + name_rva, 80).to_lowercase();
-            if !dll.contains("user32.dll") {
-                continue;
-            }
-            let thunk_rva = if orig_thunk != 0 { orig_thunk } else { first_thunk };
-            for ti in 0..4096usize {
-                let mut vb = [0u8; 8];
-                if !read_remote(h, base + thunk_rva + ti * 8, &mut vb) {
-                    break;
-                }
-                let val = u64::from_le_bytes(vb);
-                if val == 0 {
-                    break;
-                }
-                if (val & 0x8000_0000_0000_0000) != 0 {
-                    continue;
-                }
-                let fnname = read_remote_ansi(h, base + val as usize + 2, 64);
-                if !targets.iter().any(|t| fnname.eq_ignore_ascii_case(t)) {
-                    continue;
-                }
-                if stub == 0 {
-                    let p = VirtualAllocEx(h, std::ptr::null_mut(), 16, 0x3000, 0x40);
-                    if p.is_null() {
-                        logf(&format!("UU_GUARD_PATCH_ERR pid={pid} VirtualAllocEx err={}", GetLastError()));
-                        CloseHandle(h);
-                        return false;
-                    }
-                    stub = p as usize;
-                    let code = [0x31u8, 0xC0, 0xC3]; // xor eax,eax; ret
-                    if !write_remote(h, stub, &code) {
-                        VirtualFreeEx(h, p, 0, 0x8000);
-                        CloseHandle(h);
-                        return false;
-                    }
-                }
-                let slot_addr = base + first_thunk + ti * 8;
-                let mut ob = [0u8; 8];
-                if !read_remote(h, slot_addr, &mut ob) {
-                    continue;
-                }
-                let orig_ptr = u64::from_le_bytes(ob) as usize;
-                let orig_ptr = resolve_remote_export(h, pid, "user32.dll", &fnname).unwrap_or(orig_ptr);
-                let stub_bytes = (stub as u64).to_le_bytes();
-                if !write_slot_remote(h, slot_addr, &stub_bytes) {
-                    continue;
-                }
-                slots.push((slot_addr, orig_ptr));
-            }
-        }
-        if slots.is_empty() {
-            logf(&format!("UU_GUARD_NOSLOTS pid={pid} base={base:X} importRva=0x{import_rva:X}"));
-            if stub != 0 {
-                VirtualFreeEx(h, stub as *mut c_void, 0, 0x8000);
-            }
-            CloseHandle(h);
-            return false;
-        }
-        if let Ok(mut g) = guard_patches().lock() {
-            let count = slots.len();
-            g.insert(
-                pid,
-                PatchInfo {
-                    handle: h,
-                    stub,
-                    slots,
-                },
-            );
-            logf(&format!("UU_GUARD_PATCHED pid={pid} slots={count} stub=0x{stub:X}"));
-        }
-        true
-    }
-}
-
-fn guard_apply() {
-    let mut dead: Vec<u32> = Vec::new();
-    {
-        if let Ok(mut g) = guard_patches().lock() {
-            let keys: Vec<u32> = g.keys().cloned().collect();
-            for pid in keys {
-                if let Some(pi) = g.get(&pid) {
-                    if unsafe { WaitForSingleObject(pi.handle, 0) } == 0 {
-                        unsafe { CloseHandle(pi.handle) };
-                        dead.push(pid);
-                    }
-                }
-            }
-            for pid in dead {
-                g.remove(&pid);
-            }
-        }
-    }
-    unsafe {
-        let snap = CreateToolhelp32Snapshot(2, 0);
-        if snap == -1 {
-            return;
-        }
-        let mut pe: ProcessEntry32W = std::mem::zeroed();
-        pe.dw_size = std::mem::size_of::<ProcessEntry32W>() as u32;
-        if Process32FirstW(snap, &mut pe) != 0 {
-            loop {
-                if from_wide(&pe.sz_exe_file).eq_ignore_ascii_case("GameViewerServer.exe") {
-                    let pid = pe.th32_process_id;
-                    let exists = guard_patches().lock().map(|g| g.contains_key(&pid)).unwrap_or(true);
-                    if !exists {
-                        patch_process(pid);
-                    }
-                }
-                pe.dw_size = std::mem::size_of::<ProcessEntry32W>() as u32;
-                if Process32NextW(snap, &mut pe) == 0 {
-                    break;
-                }
-            }
-        }
-        CloseHandle(snap);
-    }
-}
-
-fn guard_restore() {
-    let mut restored = 0;
-    if let Ok(mut g) = guard_patches().lock() {
-        for (_, pi) in g.drain() {
-            let mut ok = true;
-            for (slot, orig) in &pi.slots {
-                let bytes = (*orig as u64).to_le_bytes();
-                if !write_slot_remote(pi.handle, *slot, &bytes) {
-                    ok = false;
-                    break;
-                }
-            }
-            if ok {
-                restored += 1;
-            }
-            unsafe {
-                if pi.stub != 0 {
-                    VirtualFreeEx(pi.handle, pi.stub as *mut c_void, 0, 0x8000);
-                }
-                if pi.handle != 0 {
-                    CloseHandle(pi.handle);
-                }
-            }
-        }
-    }
-    if restored > 0 {
-        logf(&format!("UU_GUARD_RESTORED count={restored}"));
-    }
-}
 
 // ---------------- Shadow session guard ----------------
 
-fn kill_uu_server_in_shadow(console_sid: u32) {
-    unsafe {
-        let snap = CreateToolhelp32Snapshot(2, 0);
-        if snap == -1 {
-            return;
-        }
-        let mut pe: ProcessEntry32W = std::mem::zeroed();
-        pe.dw_size = std::mem::size_of::<ProcessEntry32W>() as u32;
-        if Process32FirstW(snap, &mut pe) != 0 {
-            loop {
-                if from_wide(&pe.sz_exe_file).eq_ignore_ascii_case("GameViewerServer.exe") {
-                    let mut sid = 0u32;
-                    if ProcessIdToSessionId(pe.th32_process_id, &mut sid) != 0 && sid != console_sid {
-                        let h = OpenProcess(1, 0, pe.th32_process_id);
-                        if h != 0 {
-                            TerminateProcess(h, 1);
-                            CloseHandle(h);
-                            logf(&format!("KILLED_UU_SERVER_IN_SHADOW pid={} sid={sid}", pe.th32_process_id));
-                        }
-                    }
-                }
-                pe.dw_size = std::mem::size_of::<ProcessEntry32W>() as u32;
-                if Process32NextW(snap, &mut pe) == 0 {
-                    break;
-                }
-            }
-        }
-        CloseHandle(snap);
-    }
-}
 
 pub fn do_logoff_helper(sid: u32) {
     unsafe {
-        let console_sid = WTSGetActiveConsoleSessionId();
         let dll = wide("wtsapi32.dll");
         let wts = LoadLibraryW(dll.as_ptr());
         if wts != 0 {
@@ -1156,7 +828,6 @@ pub fn do_logoff_helper(sid: u32) {
             }
             FreeLibrary(wts);
         }
-        kill_uu_server_in_shadow(console_sid);
     }
 }
 
@@ -1542,177 +1213,174 @@ impl Engine {
         }
     }
 
-    fn plug_out_and_restore(&self, why: &str) {
-        let perr = idd_plug_out(IDD_INDEX);
-        logf(&format!("CLEANUP_PLUG_OUT err={perr} why={why}"));
+    fn restore_only(&self, why: &str) {
         if self.has_saved_original {
             let rerr = self.restore_saved();
-            logf(&format!("CLEANUP_RESTORE err={rerr}"));
+            logf(&format!("CLEANUP_RESTORE err={rerr} why={why}"));
         }
     }
 
     fn enter_off(&mut self) {
         logf(&format!("ENTER_OFF begin admin={}", if is_admin() { "True" } else { "False" }));
-        let Some(saved) = query_topology(QDC_ONLY_ACTIVE_PATHS) else {
+        let Some(mut saved) = query_topology(QDC_ONLY_ACTIVE_PATHS) else {
             logf("ERR saved original query failed");
             return;
         };
+        // 恢复目标里剔除虚拟屏，唤醒后只回到物理屏，不留幽灵屏
+        let vdd_pre = enum_adapter_names(Some(VIRTUAL_ADAPTER_NAME));
+        let before_n = saved.paths.len();
+        saved.paths.retain(|p| !vdd_pre.iter().any(|n| n == &source_gdi_name(p)));
+        if saved.paths.len() != before_n {
+            logf(&format!("SAVED_STRIP_VDD {} -> {}", before_n, saved.paths.len()));
+        }
+        if saved.paths.is_empty() {
+            logf("ERR saved original has 0 physical paths");
+            return;
+        }
         self.saved_original = saved;
         self.has_saved_original = true;
         logf(&format!("SAVED_ORIGINAL {}", describe_topology(&self.saved_original)));
-        if self.saved_original.paths.is_empty() {
-            logf("ERR saved original has 0 paths");
+
+        // 一、确认独立虚拟显示器在位（常驻设备，不需要插拔）
+        let vdd = enum_adapter_names(Some(VIRTUAL_ADAPTER_NAME));
+        if vdd.is_empty() {
+            logf(&format!(
+                "ERR virtual adapter '{}' not found; displays={}",
+                VIRTUAL_ADAPTER_NAME,
+                describe_displays()
+            ));
             return;
         }
-        let gv_before = enum_adapter_names(Some("GameViewer"));
-        if active_virtual_names(&gv_before).is_empty() {
-            let mut g = new_guid();
-            let mut err = idd_plug_in(IDD_INDEX as i32, g);
-            logf(&format!("IDD_PLUG_IN idx={} err={err}", IDD_INDEX));
-            if err != 0 {
-                let perr = idd_plug_out(IDD_INDEX);
-                thread::sleep(Duration::from_millis(400));
-                g = new_guid();
-                err = idd_plug_in(IDD_INDEX as i32, g);
-                logf(&format!("IDD_REPLUG plugOutErr={perr} plugInErr={err}"));
-            }
-        }
-        let mut merr = -1;
-        for _ in 0..10 {
-            thread::sleep(Duration::from_millis(200));
-            merr = idd_update_modes(IDD_INDEX, VIRTUAL_WIDTH, VIRTUAL_HEIGHT, VIRTUAL_SYNC);
-            if merr == 0 {
-                break;
-            }
-        }
-        logf(&format!("IDD_UPDATE_MODES {VIRTUAL_WIDTH}x{VIRTUAL_HEIGHT}@{VIRTUAL_SYNC} err={merr}"));
-        let mut appeared = false;
-        for _ in 0..4 {
-            thread::sleep(Duration::from_millis(250));
-            if let Some(cur) = query_topology(QDC_ONLY_ACTIVE_PATHS) {
-                if !active_virtual_paths(&cur, &gv_before).is_empty() {
-                    appeared = true;
-                    break;
+        logf(&format!("VDD_ADAPTERS {vdd:?}"));
+
+        // 二、从全量路径里挑出虚拟屏自己的显示路径
+        let mut source_topo = self.saved_original.clone();
+        let mut vpaths: Vec<DISPLAYCONFIG_PATH_INFO> = Vec::new();
+        if let Some(all) = query_topology(QDC_ALL_PATHS) {
+            source_topo = all.clone();
+            for p in &all.paths {
+                if vdd.iter().any(|n| n == &source_gdi_name(p)) {
+                    vpaths.push(*p);
                 }
             }
         }
-        if !appeared {
-            let ext_err = unsafe { SetDisplayConfig(None, None, sdc_flags(SDC_APPLY | SDC_TOPOLOGY_EXTEND)) };
-            logf(&format!("FORCE_EXTEND_TOPOLOGY err={ext_err}"));
-            if ext_err == 0 {
-                for _ in 0..25 {
-                    thread::sleep(Duration::from_millis(300));
-                    if let Some(cur) = query_topology(QDC_ONLY_ACTIVE_PATHS) {
-                        if !active_virtual_paths(&cur, &gv_before).is_empty() {
-                            appeared = true;
-                            break;
+        logf(&format!("VDD_PATHS count={}", vpaths.len()));
+
+        // 三、虚拟屏还没进桌面时，用扩展模式拉起来一次
+        if active_virtual_paths(&self.saved_original, &vdd).is_empty() {
+            let ext = unsafe { SetDisplayConfig(None, None, sdc_flags(SDC_APPLY | SDC_TOPOLOGY_EXTEND)) };
+            logf(&format!("VDD_FORCE_EXTEND err={ext}"));
+            let mut got = false;
+            for _ in 0..25 {
+                thread::sleep(Duration::from_millis(200));
+                if let Some(t) = query_topology(QDC_ONLY_ACTIVE_PATHS) {
+                    if !active_virtual_paths(&t, &vdd).is_empty() {
+                        got = true;
+                        break;
+                    }
+                }
+            }
+            logf(&format!("VDD_EXTEND_READY got={got}"));
+        }
+
+        // 三、五：虚拟屏分辨率自适应主屏（任何机器、任何显示器都不写死尺寸）
+        if let Some((pw, ph)) = physical_source_size(&self.saved_original, &vdd) {
+            if let Some(vgdi) = vdd.first() {
+                let cur = current_display_mode(vgdi);
+                let need = match cur {
+                    Some((cw, ch, _)) => cw != pw || ch != ph,
+                    None => true,
+                };
+                logf(&format!("VDD_MODE_ADAPT target={pw}x{ph} current={cur:?} need={need}"));
+                if need {
+                    let modes = display_modes(vgdi);
+                    let exact = modes.iter().find(|(w, h, _)| *w == pw && *h == ph).copied();
+                    let chosen = exact
+                        .or_else(|| {
+                            modes
+                                .iter()
+                                .filter(|(w, h, _)| *w <= pw && *h <= ph)
+                                .max_by_key(|(w, h, _)| *w as u64 * *h as u64)
+                                .copied()
+                        })
+                        .or_else(|| modes.iter().max_by_key(|(w, h, _)| *w as u64 * *h as u64).copied());
+                    match chosen {
+                        Some((w, h, hz)) => {
+                            let e = apply_display_mode(vgdi, w, h, hz);
+                            logf(&format!(
+                                "VDD_MODE_APPLY {w}x{h}@{hz} err={e} exact={}",
+                                w == pw && h == ph
+                            ));
+                            thread::sleep(Duration::from_millis(800));
                         }
+                        None => logf("VDD_MODE_APPLY skipped no modes"),
                     }
                 }
             }
         }
-        logf(&format!("IDD_APPEARED={} displays={}", if appeared { "True" } else { "False" }, describe_displays()));
-        thread::sleep(Duration::from_millis(300));
-        let Some(mut active_after_plug) = query_topology(QDC_ONLY_ACTIVE_PATHS) else {
-            self.plug_out_and_restore("query active failed");
-            return;
-        };
-        logf(&format!("AFTER_PLUG_ACTIVE {}", describe_topology(&active_after_plug)));
-        let mut gv_now = enum_adapter_names(Some("GameViewer"));
-        if active_virtual_paths(&active_after_plug, &gv_now).is_empty() {
-            let fext = unsafe { SetDisplayConfig(None, None, sdc_flags(SDC_APPLY | SDC_TOPOLOGY_EXTEND)) };
-            logf(&format!("FORCE_EXTEND_AFTER_PLUG err={fext}"));
-            if fext == 0 {
-                for _ in 0..25 {
-                    thread::sleep(Duration::from_millis(300));
-                    if let Some(cur) = query_topology(QDC_ONLY_ACTIVE_PATHS) {
-                        active_after_plug = cur;
-                        gv_now = enum_adapter_names(Some("GameViewer"));
-                        if !active_virtual_paths(&active_after_plug, &gv_now).is_empty() {
-                            break;
-                        }
-                    }
-                }
-                logf(&format!("AFTER_FORCE_EXTEND_ACTIVE {}", describe_topology(&active_after_plug)));
+
+        // 三、六：统一重取路径与模式（前面任何拓扑变动都会让旧 modeInfoIdx 失效 → err=87）
+        let mut final_ok = false;
+        if let Some(act1) = query_topology(QDC_ONLY_ACTIVE_PATHS) {
+            let av = active_virtual_paths(&act1, &vdd);
+            if !av.is_empty() {
+                vpaths = av;
+                source_topo = act1.clone();
+                final_ok = true;
+                logf(&format!("VDD_PATHS_FINAL src=active count={}", vpaths.len()));
             }
         }
-        let mut vpaths = active_virtual_paths(&active_after_plug, &gv_now);
-        let mut source_topo = active_after_plug.clone();
+        if !final_ok {
+            if let Some(all2) = query_topology(QDC_ALL_PATHS) {
+                source_topo = all2.clone();
+                vpaths.clear();
+                for p in &all2.paths {
+                    if vdd.iter().any(|n| n == &source_gdi_name(p)) {
+                        vpaths.push(*p);
+                    }
+                }
+                logf(&format!("VDD_PATHS_FINAL src=all count={}", vpaths.len()));
+            }
+        }
+
         if vpaths.is_empty() {
-            if let Some(all) = query_topology(QDC_ALL_PATHS) {
-                logf(&format!("ALL_PATHS_AFTER_PLUG {}", describe_topology(&all)));
-                let mut first_gv: Option<String> = None;
-                let mut best_num = i32::MAX;
-                for n in &gv_now {
-                    if let Some(idx) = n.rfind("DISPLAY") {
-                        if let Ok(num) = n[idx + 7..].parse::<i32>() {
-                            if num > 0 && num < best_num {
-                                best_num = num;
-                                first_gv = Some(n.clone());
-                            }
-                        }
-                    }
-                }
-                if let Some(fgv) = first_gv {
-                    let mut chosen: Option<DISPLAYCONFIG_PATH_INFO> = None;
-                    for p in &all.paths {
-                        if source_gdi_name(p) == fgv && p.targetInfo.id == 256 {
-                            chosen = Some(*p);
-                            break;
-                        }
-                    }
-                    if chosen.is_none() {
-                        for p in &all.paths {
-                            if source_gdi_name(p) == fgv {
-                                chosen = Some(*p);
-                                break;
-                            }
-                        }
-                    }
-                    if let Some(c) = chosen {
-                        vpaths.push(c);
-                    }
-                }
-                source_topo = all;
-            }
-        }
-        if vpaths.is_empty() {
-            logf(&format!("ERR no virtual path available after plug; displays={}", describe_displays()));
-            self.plug_out_and_restore("no virtual path");
+            logf(&format!("ERR no virtual path available; displays={}", describe_displays()));
+            self.restore_only("no virtual path");
             return;
         }
+
+        // 四、只留虚拟屏，物理屏断开
         let serr = self.switch_to_paths(&vpaths, &source_topo);
         logf(&format!("SET_VIRTUAL_ONLY err={serr} count={}", vpaths.len()));
         thread::sleep(Duration::from_millis(700));
+
         let Some(off_active) = query_topology(QDC_ONLY_ACTIVE_PATHS) else {
-            self.plug_out_and_restore("query off active failed");
+            logf("ERR query off active failed");
+            self.restore_only("query off active failed");
             return;
         };
         logf(&format!("OFF_VERIFY {} displays={}", describe_topology(&off_active), describe_displays()));
         let only_virtual = !off_active.paths.is_empty()
-            && active_virtual_paths(&off_active, &gv_now).len() == off_active.paths.len();
+            && active_virtual_paths(&off_active, &vdd).len() == off_active.paths.len();
         if !only_virtual {
             logf("ERR virtual-only switch not effective; restoring");
             self.restore_saved();
             return;
         }
+
         IS_OFF.store(true, Ordering::Relaxed);
         self.last_off_topology = off_active;
         self.watchdog_tick = 0;
-        guard_apply();
         logf("OFF_OK");
         trim_working_set();
     }
 
     fn watchdog(&mut self) {
         self.watchdog_tick += 1;
-        if self.watchdog_tick == 1 || self.watchdog_tick % 5 == 0 {
-            guard_apply();
-        }
         let Some(active) = query_topology(QDC_ONLY_ACTIVE_PATHS) else {
             return;
         };
-        let gv = enum_adapter_names(Some("GameViewer"));
+        let gv = enum_adapter_names(Some(VIRTUAL_ADAPTER_NAME));
         let mut has_physical = false;
         let mut virtual_count = 0usize;
         for p in &active.paths {
@@ -1737,7 +1405,7 @@ impl Engine {
                 if ferr == 0 {
                     thread::sleep(Duration::from_millis(150));
                     if let Some(chk) = query_topology(QDC_ONLY_ACTIVE_PATHS) {
-                        let gv2 = enum_adapter_names(Some("GameViewer"));
+                        let gv2 = enum_adapter_names(Some(VIRTUAL_ADAPTER_NAME));
                         fast = !chk.paths.is_empty()
                             && active_virtual_paths(&chk, &gv2).len() == chk.paths.len();
                     }
@@ -1757,19 +1425,14 @@ impl Engine {
             let Some(active) = query_topology(QDC_ONLY_ACTIVE_PATHS) else {
                 return;
             };
-            let gv = enum_adapter_names(Some("GameViewer"));
+            let vdd = enum_adapter_names(Some(VIRTUAL_ADAPTER_NAME));
             let has_physical = active
                 .paths
                 .iter()
-                .any(|p| !gv.iter().any(|n| n == &source_gdi_name(p)));
+                .any(|p| !vdd.iter().any(|n| n == &source_gdi_name(p)));
             if has_physical {
-                let perr = idd_plug_out(IDD_INDEX);
-                logf(&format!("WAKE_PLUG_OUT err={perr}"));
-                thread::sleep(Duration::from_millis(250));
-                let final_active = query_topology(QDC_ONLY_ACTIVE_PATHS).unwrap_or_default();
-                logf(&format!("WAKE_OK {} displays={}", describe_topology(&final_active), describe_displays()));
+                logf(&format!("WAKE_OK {} displays={}", describe_topology(&active), describe_displays()));
                 IS_OFF.store(false, Ordering::Relaxed);
-                guard_restore();
                 trim_working_set();
             } else {
                 logf(&format!("ERR wake physical not active; keeping virtual: {}", describe_topology(&active)));
@@ -1787,7 +1450,7 @@ fn worker_thread() {
     let handles: [Handle; 6] = [ev.worker, ev.off, ev.wake, ev.toggle, ev.legacy_off, ev.legacy_wake];
     let mut eng = Engine::new();
     if let Some(active) = query_topology(QDC_ONLY_ACTIVE_PATHS) {
-        let gv = enum_adapter_names(Some("GameViewer"));
+        let gv = enum_adapter_names(Some(VIRTUAL_ADAPTER_NAME));
         let mut has_physical = false;
         let mut has_virtual = false;
         for p in &active.paths {
@@ -1800,7 +1463,19 @@ fn worker_thread() {
         if has_virtual && !has_physical {
             IS_OFF.store(true, Ordering::Relaxed);
             eng.last_off_topology = active.clone();
-            guard_apply();
+        } else if has_virtual && has_physical {
+            // 启动时把虚拟屏从桌面摘掉，避免平时多出一块幽灵屏
+            let vdd = enum_adapter_names(Some(VIRTUAL_ADAPTER_NAME));
+            let phys: Vec<DISPLAYCONFIG_PATH_INFO> = active
+                .paths
+                .iter()
+                .filter(|p| !vdd.iter().any(|n| n == &source_gdi_name(p)))
+                .cloned()
+                .collect();
+            if !phys.is_empty() && phys.len() < active.paths.len() {
+                let e = eng.switch_to_paths(&phys, &active);
+                logf(&format!("STARTUP_STRIP_VDD err={e}"));
+            }
         }
         logf(&format!(
             "STARTUP active: {} initialOff={}",
@@ -2227,39 +1902,3 @@ pub fn start(port: u16) {
     logf("XIKAN_START integrated screen-off + viewer");
 }
 
-// Raw DeviceIoControl declaration kept near IDD code.
-#[link(name = "kernel32")]
-unsafe extern "system" {
-    fn DeviceIoControl(
-        device: isize,
-        code: u32,
-        in_buf: *const c_void,
-        in_size: u32,
-        out_buf: *mut c_void,
-        out_size: u32,
-        returned: *mut u32,
-        overlapped: *mut c_void,
-    ) -> i32;
-    fn CreateFileW(
-        name: *const u16,
-        access: u32,
-        share: u32,
-        sa: *const c_void,
-        creation: u32,
-        flags: u32,
-        template: isize,
-    ) -> isize;
-}
-
-unsafe fn device_io_control(
-    h: isize,
-    code: u32,
-    in_buf: *const c_void,
-    in_size: u32,
-    out_buf: *mut c_void,
-    out_size: u32,
-    returned: *mut u32,
-    overlapped: *mut c_void,
-) -> i32 {
-    unsafe { DeviceIoControl(h, code, in_buf, in_size, out_buf, out_size, returned, overlapped) }
-}
