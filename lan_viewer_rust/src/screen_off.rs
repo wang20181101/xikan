@@ -1029,14 +1029,19 @@ pub fn request_toggle() {
 
 fn request_exit() {
     EXIT_REQUESTED.store(true, Ordering::Relaxed);
+    logf("EXIT_REQUEST tray");
     if IS_OFF.load(Ordering::Relaxed) {
         request_wake("tray-exit");
-    } else {
-        let h = TRAY_HWND.load(Ordering::Relaxed);
-        if h != 0 {
-            unsafe { PostMessageW(h, WM_CLOSE, 0, 0) };
-        }
+        thread::sleep(Duration::from_millis(800));
     }
+    let h = TRAY_HWND.load(Ordering::Relaxed);
+    if h != 0 {
+        tray_notify_delete(h);
+        unsafe { PostMessageW(h, WM_CLOSE, 0, 0) };
+    }
+    logf("EXIT_DONE");
+    thread::sleep(Duration::from_millis(150));
+    std::process::exit(0);
 }
 
 pub fn is_off() -> bool {

@@ -1152,7 +1152,7 @@ async fn main() {
     let daemon_mode = args.iter().any(|a| a == "--daemon");
     let enable_screen_off = !args.iter().any(|a| a == "--no-screen-off");
     if enable_screen_off && !daemon_mode && screen_off::is_running() {
-        screen_off::open_browser();
+        eprintln!("[xikan] already running; tray icon is in the notification area (Ctrl+Alt+Q = screen off)");
         return;
     }
     let (tx_screen, _) = broadcast::channel::<Arc<Frame>>(8);
@@ -1214,11 +1214,13 @@ async fn main() {
     eprintln!("[server] rust viewer {VERSION} listening on http://{addr}/");
     if enable_screen_off {
         screen_off::start(port);
-        if !daemon_mode {
+        if args.iter().any(|a| a == "--open") {
             std::thread::spawn(|| {
                 std::thread::sleep(Duration::from_millis(900));
                 screen_off::open_browser();
             });
+        } else {
+            eprintln!("[xikan] tray ready: right-click the XK icon for menu, Ctrl+Alt+Q to screen off (add --open to open the page)");
         }
     }
     if let Err(e) = axum::serve(
