@@ -5,6 +5,7 @@
 
 use crate::config;
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
 
@@ -20,6 +21,14 @@ const WM_CTLCOLOREDIT: u32 = 0x0133;
 const WM_CTLCOLORLISTBOX: u32 = 0x0134;
 const WM_SETFONT: u32 = 0x0030;
 const WM_DRAWITEM: u32 = 0x002B;
+const WM_SIZE: u32 = 0x0005;
+const WM_DPICHANGED: u32 = 0x02E0;
+/// 显示器恢复后由 screen_off 投递，请求按当前 DPI 重排窗口（防系统把窗口缩掉）
+pub const WM_APP_RENORMALIZE: u32 = 0x8000 + 21;
+
+const SWP_NOMOVE: u32 = 0x0002;
+const SWP_NOZORDER: u32 = 0x0004;
+const SWP_NOACTIVATE: u32 = 0x0010;
 
 const BM_SETCHECK: u32 = 0x00F1;
 const BM_GETCHECK: u32 = 0x00F0;
@@ -32,6 +41,7 @@ const WS_CHILD: u32 = 0x4000_0000;
 const WS_VISIBLE: u32 = 0x1000_0000;
 const WS_CLIPCHILDREN: u32 = 0x0200_0000;
 const WS_CAPTION: u32 = 0x00C0_0000;
+const WS_POPUP: u32 = 0x8000_0000;
 const WS_SYSMENU: u32 = 0x0008_0000;
 const WS_MINIMIZEBOX: u32 = 0x0002_0000;
 const WS_TABSTOP: u32 = 0x0001_0000;
@@ -59,15 +69,15 @@ const ID_CANCEL: usize = 2;
 const ID_OPEN_DIR: usize = 10;
 const ID_OPEN_LOG: usize = 11;
 
-const CLR_BG: u32 = 0x00F6F4F5;
-const CLR_NAV: u32 = 0x00F2F0F1;
+const CLR_BG: u32 = 0x00F7F8FA;
+const CLR_NAV: u32 = 0x00F5F6F8;
 const CLR_WHITE: u32 = 0x00FF_FFFF;
-const CLR_TEXT: u32 = 0x0029231F;
-const CLR_TEXT2: u32 = 0x00736A64;
+const CLR_TEXT: u32 = 0x001F2329;
+const CLR_TEXT2: u32 = 0x008A9099;
 const CLR_GREEN: u32 = 0x005A8E1E;
 const CLR_GREEN_TXT: u32 = 0x00436B0F;
 const CLR_MINT: u32 = 0x00EFF6E8;
-const CLR_LINE: u32 = 0x00E1DCD9;
+const CLR_LINE: u32 = 0x00E8EAED;
 
 const WIN_W: i32 = 940;
 const WIN_H: i32 = 640;
@@ -76,9 +86,51 @@ const NAV_W: i32 = 200;
 const BOTTOM: i32 = 72;
 const ROW_H: i32 = 82;
 const PAD: i32 = 32;
-const PAGE_BOTTOM: usize = 9; // 常显（底部按钮）
+const PAGE_BOTTOM: usize = 9; // 常显（底部按钮与状态行）
 
 const NAV_ITEMS: [&str; 5] = ["常规", "息屏", "看屏", "安全", "关于"];
+
+/// 全局 DPI 缩放（千分比）：125% 屏幕下为 1250，布局与字体统一按它放大，
+/// 避免客户区比绘制范围大、右侧露黑边，也避免字太小。
+static SCALE: AtomicI32 = AtomicI32::new(1000);
+/// 正在按新 DPI 重排，避免 WM_SIZE 校验递归
+static REORDERING: AtomicBool = AtomicBool::new(false);
+
+/// 控件创建时的逻辑布局，DPI 变化或窗口被系统改动后按它重排
+#[derive(Clone, Copy)]
+struct CtlLay {
+    hwnd: isize,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    font: isize,
+}
+
+fn layout() -> &'static Mutex<Vec<CtlLay>> {
+    static S: OnceLock<Mutex<Vec<CtlLay>>> = OnceLock::new();
+    S.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// 已创建字体的 (句柄, 逻辑字号, 字重)，DPI 变化时按同一份规格重建
+fn font_map() -> &'static Mutex<Vec<(isize, i32, i32)>> {
+    static S: OnceLock<Mutex<Vec<(isize, i32, i32)>>> = OnceLock::new();
+    S.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn sc(v: i32) -> i32 {
+    let s = SCALE.load(Ordering::Relaxed);
+    ((v as i64 * s as i64) / 1000) as i32
+}
+
+fn R(l: i32, t: i32, r: i32, b: i32) -> Rect {
+    Rect {
+        left: sc(l),
+        top: sc(t),
+        right: sc(r),
+        bottom: sc(b),
+    }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -214,6 +266,26 @@ unsafe extern "system" {
     fn GetLastError() -> u32;
 }
 
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn GetDC(hwnd: isize) -> isize;
+    fn ReleaseDC(hwnd: isize, hdc: isize) -> i32;
+    fn ReleaseCapture() -> i32;
+    fn SetWindowPos(hwnd: isize, after: isize, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
+    fn PostMessageW(hwnd: isize, msg: u32, wp: usize, lp: isize) -> i32;
+}
+
+#[link(name = "gdi32")]
+unsafe extern "system" {
+    fn GetDeviceCaps(hdc: isize, index: i32) -> i32;
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn LoadLibraryW(name: *const u16) -> isize;
+    fn GetProcAddress(h: isize, name: *const u8) -> isize;
+}
+
 #[link(name = "shell32")]
 unsafe extern "system" {
     fn ShellExecuteW(
@@ -245,6 +317,7 @@ struct Ui {
     brush_green: isize,
     pen_green: isize,
     pen_line: isize,
+    brush_line: isize,
     chk_autostart: isize,
     chk_open_settings: isize,
     chk_ctrl: isize,
@@ -277,8 +350,141 @@ fn current_hwnd() -> isize {
 
 unsafe fn mk_font(size: i32, weight: i32) -> isize {
     let face = wide("Microsoft YaHei UI");
+    let h = unsafe {
+        CreateFontW(-sc(size), 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr())
+    };
+    if h != 0 {
+        if let Ok(mut m) = font_map().lock() {
+            m.push((h, size, weight));
+        }
+    }
+    h
+}
+
+/// 读取主屏当前 DPI（缩放百分比对应千分比）
+unsafe fn current_scale() -> i32 {
+    let dpi = unsafe {
+        let dc = GetDC(0);
+        let d = if dc != 0 { GetDeviceCaps(dc, 88) } else { 96 };
+        if dc != 0 {
+            ReleaseDC(0, dc);
+        }
+        if d <= 0 {
+            96
+        } else {
+            d
+        }
+    };
+    (((dpi as i64 * 1000) / 96) as i32).clamp(1000, 3000)
+}
+
+/// 按新缩放重设窗口尺寸、控件位置与字体。
+/// 息屏期间虚拟显示器接管（DPI 96），点亮回来后系统会把窗口缩成未缩放尺寸，
+/// 这里统一纠正，避免勾选框/保存按钮/标题栏按钮被挤出窗口。
+pub fn relayout(new_scale: i32) {
+    let new_scale = new_scale.clamp(1000, 3000);
+    let old_scale = SCALE.load(Ordering::Relaxed);
+    let hwnd = current_hwnd();
+    if hwnd == 0 || unsafe { IsWindow(hwnd) } == 0 {
+        SCALE.store(new_scale, Ordering::Relaxed);
+        return;
+    }
+    SCALE.store(new_scale, Ordering::Relaxed);
+    REORDERING.store(true, Ordering::Relaxed);
     unsafe {
-        CreateFontW(-size, 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr())
+        SetWindowPos(
+            hwnd,
+            0,
+            0,
+            0,
+            sc(WIN_W),
+            sc(WIN_H),
+            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+    // 缩放变了才重建字体（同缩放只纠正尺寸，避免频繁删建 GDI 对象）
+    let mut remap: Vec<(isize, isize)> = Vec::new();
+    if new_scale != old_scale {
+        let olds: Vec<(isize, i32, i32)> = {
+            let m = font_map().lock().unwrap_or_else(|p| p.into_inner());
+            m.clone()
+        };
+        for (hf, size, weight) in olds {
+            let nf = unsafe { mk_font(size, weight) };
+            if nf != 0 && nf != hf {
+                remap.push((hf, nf));
+            }
+        }
+        {
+            let mut g = ui().lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(u) = g.as_mut() {
+                let fix = |f: isize| -> isize {
+                    remap.iter().find(|(o, _)| *o == f).map(|(_, n)| *n).unwrap_or(f)
+                };
+                u.font_title = fix(u.font_title);
+                u.font_body = fix(u.font_body);
+                u.font_hint = fix(u.font_hint);
+                u.font_nav = fix(u.font_nav);
+                u.font_nav_sel = fix(u.font_nav_sel);
+            }
+        }
+    }
+    let lays: Vec<CtlLay> = {
+        let l = layout().lock().unwrap_or_else(|p| p.into_inner());
+        l.clone()
+    };
+    for c in lays.iter() {
+        let nf = remap
+            .iter()
+            .find(|(o, _)| *o == c.font)
+            .map(|(_, n)| *n)
+            .unwrap_or(c.font);
+        unsafe {
+            SetWindowPos(
+                c.hwnd,
+                0,
+                sc(c.x),
+                sc(c.y),
+                sc(c.w),
+                sc(c.h),
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            if nf != 0 && nf != c.font {
+                SendMessageW(c.hwnd, WM_SETFONT, nf as usize, 1);
+            }
+        }
+    }
+    if !remap.is_empty() {
+        for (of, _) in remap.iter() {
+            unsafe { DeleteObject(*of) };
+        }
+        if let Ok(mut m) = font_map().lock() {
+            m.retain(|(hf, _, _)| !remap.iter().any(|(o, _)| o == hf));
+        }
+        let mut l = layout().lock().unwrap_or_else(|p| p.into_inner());
+        for c in l.iter_mut() {
+            if let Some((_, n)) = remap.iter().find(|(o, _)| *o == c.font) {
+                c.font = *n;
+            }
+        }
+    }
+    unsafe { InvalidateRect(hwnd, std::ptr::null(), 1) };
+    REORDERING.store(false, Ordering::Relaxed);
+    crate::screen_off::logf(&format!(
+        "SETTINGS_RELAYOUT old={} new={} size={}x{} ctl={}",
+        old_scale,
+        new_scale,
+        sc(WIN_W),
+        sc(WIN_H),
+        lays.len()
+    ));
+}
+
+/// 显示器恢复后调用：按当前 DPI 重新对齐（跨线程走消息，不直接动窗口）
+pub fn renormalize() {
+    let h = current_hwnd();
+    if h != 0 && unsafe { IsWindow(h) } != 0 {
+        unsafe { PostMessageW(h, WM_APP_RENORMALIZE, 0, 0) };
     }
 }
 
@@ -288,7 +494,7 @@ unsafe fn text(hdc: isize, font: isize, color: u32, x: i32, y: i32, s: &str) {
         SetBkMode(hdc, TRANSPARENT);
         SetTextColor(hdc, color);
         let w = wide(s);
-        TextOutW(hdc, x, y, w.as_ptr(), (w.len() - 1) as i32);
+        TextOutW(hdc, sc(x), sc(y), w.as_ptr(), (w.len() - 1) as i32);
     }
 }
 
@@ -340,16 +546,17 @@ impl Builder {
     ) -> isize {
         let cls = wide(class);
         let txt = wide(label);
+        let lay_h = h;
         let h = unsafe {
             CreateWindowExW(
                 0,
                 cls.as_ptr(),
                 txt.as_ptr(),
                 style,
-                x,
-                y,
-                w,
-                h,
+                sc(x),
+                sc(y),
+                sc(w),
+                sc(h),
                 self.hwnd,
                 id as isize,
                 self.inst,
@@ -358,6 +565,18 @@ impl Builder {
         };
         if h != 0 && font != 0 {
             unsafe { SendMessageW(h, WM_SETFONT, font as usize, 1) };
+        }
+        if h != 0 {
+            if let Ok(mut l) = layout().lock() {
+                l.push(CtlLay {
+                    hwnd: h,
+                    x,
+                    y,
+                    w,
+                    h: lay_h,
+                    font,
+                });
+            }
         }
         self.ctl.push((h, page));
         h
@@ -514,8 +733,8 @@ unsafe fn build_ui(hwnd: isize, inst: isize) -> Ui {
 
     let y1 = row_y(1);
     unsafe {
-        b.label("允许物理键鼠唤醒屏幕", cx, y1, cw - 160, 22, f_body, 1);
-        b.label("不勾选时敲键盘、动鼠标都不会点亮屏幕，只能用快捷方式或托盘菜单", cx, y1 + 26, cw - 160, 20, f_hint, 1);
+        b.label("允许鼠标、电源键、开盖等方式唤醒屏幕", cx, y1, cw - 160, 22, f_body, 1);
+        b.label("不勾选（默认）时只有键盘能唤醒，动鼠标不会点亮屏幕；勾选后键鼠与其他物理唤醒都生效", cx, y1 + 26, cw - 160, 20, f_hint, 1);
     }
     let chk_phys_wake = unsafe { b.check("启用", right - 120, y1, 120, f_body, 1, cfg.allow_physical_wake) };
 
@@ -622,7 +841,7 @@ unsafe fn build_ui(hwnd: isize, inst: isize) -> Ui {
     // ---------------- 底部按钮（常显） ----------------
     let by = WIN_H - BOTTOM + (BOTTOM - 44) / 2;
     unsafe {
-        b.button("保存", WIN_W - PAD - 120 - 108, by, 120, 44, ID_SAVE, f_body, PAGE_BOTTOM);
+        b.button("保存", WIN_W - PAD - 120 - 12 - 104, by, 120, 44, ID_SAVE, f_body, PAGE_BOTTOM);
         b.button("取消", WIN_W - PAD - 104, by, 104, 44, ID_CANCEL, f_body, PAGE_BOTTOM);
     }
     // 底部状态行：保存结果与“需重启生效”提示写在这里，不弹模态框
@@ -645,6 +864,7 @@ unsafe fn build_ui(hwnd: isize, inst: isize) -> Ui {
         brush_green: unsafe { CreateSolidBrush(CLR_GREEN) },
         pen_green: unsafe { CreatePen(0, 1, CLR_GREEN) },
         pen_line: unsafe { CreatePen(0, 1, CLR_LINE) },
+        brush_line: unsafe { CreateSolidBrush(CLR_LINE) },
         chk_autostart,
         chk_open_settings,
         chk_ctrl,
@@ -664,31 +884,19 @@ unsafe fn build_ui(hwnd: isize, inst: isize) -> Ui {
 
 unsafe fn paint_all(hdc: isize, u: &Ui) {
     unsafe {
-        fill(
-            hdc,
-            Rect { left: 0, top: 0, right: WIN_W, bottom: WIN_H },
-            u.brush_bg,
-        );
-        // 顶部标题条
-        fill(
-            hdc,
-            Rect { left: 0, top: 0, right: WIN_W, bottom: TOP },
-            u.brush_white,
-        );
+        // 整窗底
+        fill(hdc, R(0, 0, WIN_W, WIN_H), u.brush_bg);
+        // 自绘标题条（无系统标题栏，故不显示任何程序图标）
+        fill(hdc, R(0, 0, WIN_W, TOP), u.brush_white);
         text(hdc, u.font_title, CLR_TEXT, PAD, 16, "息看");
         text(hdc, u.font_hint, CLR_TEXT2, PAD + 62, 24, "局域网看屏 · 一键息屏");
-        fill(
-            hdc,
-            Rect { left: 0, top: TOP, right: WIN_W, bottom: TOP + 1 },
-            u.pen_line,
-        );
+        // 标题条右侧：最小化、关闭（44x44 热区，与正文同色系）
+        text_center(hdc, u.font_body, CLR_TEXT2, R(WIN_W - 100, 8, WIN_W - 56, 52), "—");
+        text_center(hdc, u.font_body, CLR_TEXT2, R(WIN_W - 52, 8, WIN_W - 8, 52), "×");
+        fill(hdc, R(0, TOP, WIN_W, TOP + 1), u.brush_line);
 
         // 左侧导航
-        fill(
-            hdc,
-            Rect { left: 0, top: TOP, right: NAV_W, bottom: WIN_H - BOTTOM },
-            u.brush_nav,
-        );
+        fill(hdc, R(0, TOP, NAV_W, WIN_H - BOTTOM), u.brush_nav);
         for (i, name) in NAV_ITEMS.iter().enumerate() {
             let y = TOP + 16 + (i as i32) * 48;
             let item = Rect {
@@ -699,18 +907,21 @@ unsafe fn paint_all(hdc: isize, u: &Ui) {
             };
             if i == u.page {
                 let ob = SelectObject(hdc, u.brush_white);
-                let op = SelectObject(hdc, GetStockObject(5)); // NULL_PEN
-                RoundRect(hdc, item.left, item.top, item.right, item.bottom, 12, 12);
+                let op = SelectObject(hdc, GetStockObject(8)); // NULL_PEN
+                RoundRect(
+                    hdc,
+                    sc(item.left),
+                    sc(item.top),
+                    sc(item.right),
+                    sc(item.bottom),
+                    sc(10),
+                    sc(10),
+                );
                 SelectObject(hdc, op);
                 SelectObject(hdc, ob);
                 fill(
                     hdc,
-                    Rect {
-                        left: item.left + 8,
-                        top: item.top + 12,
-                        right: item.left + 11,
-                        bottom: item.bottom - 12,
-                    },
+                    R(item.left + 8, item.top + 12, item.left + 11, item.bottom - 12),
                     u.brush_green,
                 );
                 text(hdc, u.font_nav_sel, CLR_TEXT, item.left + 22, item.top + 10, name);
@@ -720,23 +931,17 @@ unsafe fn paint_all(hdc: isize, u: &Ui) {
         }
 
         // 内容区白底（页标题由左侧导航选中态表达，不再重复）
-        fill(
-            hdc,
-            Rect { left: NAV_W, top: TOP, right: WIN_W, bottom: WIN_H - BOTTOM },
-            u.brush_white,
-        );
+        fill(hdc, R(NAV_W, TOP, WIN_W, WIN_H - BOTTOM), u.brush_white);
 
         // 底部操作条
-        fill(
-            hdc,
-            Rect { left: 0, top: WIN_H - BOTTOM, right: WIN_W, bottom: WIN_H },
-            u.brush_white,
-        );
-        fill(
-            hdc,
-            Rect { left: 0, top: WIN_H - BOTTOM, right: WIN_W, bottom: WIN_H - BOTTOM + 1 },
-            u.pen_line,
-        );
+        fill(hdc, R(0, WIN_H - BOTTOM, WIN_W, WIN_H), u.brush_white);
+        fill(hdc, R(0, WIN_H - BOTTOM, WIN_W, WIN_H - BOTTOM + 1), u.brush_line);
+
+        // 窗口外框 1px 细边（Win11 走 DWM 圆角，这里只补描边）
+        fill(hdc, R(0, 0, WIN_W, 1), u.brush_line);
+        fill(hdc, R(0, WIN_H - 1, WIN_W, WIN_H), u.brush_line);
+        fill(hdc, R(0, 0, 1, WIN_H), u.brush_line);
+        fill(hdc, R(WIN_W - 1, 0, WIN_W, WIN_H), u.brush_line);
     }
 }
 
@@ -797,8 +1002,10 @@ unsafe fn read_form() -> Option<Form> {
     }
 }
 
-unsafe fn do_save() {
-    let Some(form) = (unsafe { read_form() }) else { return };
+unsafe fn save_form() -> Result<String, String> {
+    let Some(form) = (unsafe { read_form() }) else {
+        return Err("表单读取失败".to_string());
+    };
     let old = config::get();
     let mut cfg = old.clone();
     cfg.autostart = form.autostart;
@@ -818,8 +1025,7 @@ unsafe fn do_save() {
     }
     cfg.sanitize();
     if !cfg.hotkey.is_valid() {
-        unsafe { set_status("快捷键至少要有一个修饰键（Ctrl/Alt/Shift/Win）加一个字母或数字，未保存") };
-        return;
+        return Err("快捷键至少要有一个修饰键（Ctrl/Alt/Shift/Win）加一个字母或数字".to_string());
     }
     let saved = config::set(cfg.clone());
     let auto_ok = config::set_autostart(cfg.autostart);
@@ -844,8 +1050,15 @@ unsafe fn do_save() {
     if notes.is_empty() {
         notes.push("设置已保存".to_string());
     }
-    unsafe { set_status(&notes.join("；")) };
     crate::screen_off::logf(&format!("SETTINGS_SAVED {}", notes.join(" | ")));
+    Ok(notes.join("；"))
+}
+
+unsafe fn do_save() {
+    match save_form() {
+        Ok(msg) => set_status(&msg),
+        Err(e) => set_status(&format!("{e}，未保存")),
+    }
 }
 
 unsafe fn set_status(msg: &str) {
@@ -865,6 +1078,38 @@ unsafe fn set_status(msg: &str) {
 unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) -> isize {
     unsafe {
         match msg {
+            WM_SIZE => {
+                // 最小化时客户区为 0，不做纠正，否则无法最小化
+                if wp == 1 {
+                    return 0;
+                }
+                let cw = (lp & 0xFFFF) as i32;
+                let ch = ((lp >> 16) & 0xFFFF) as i32;
+                let tw = sc(WIN_W);
+                let th = sc(WIN_H);
+                if !REORDERING.load(Ordering::Relaxed) && (cw != tw || ch != th) {
+                    crate::screen_off::logf(&format!(
+                        "SETTINGS_SIZE_FIX got={}x{} want={}x{}",
+                        cw, ch, tw, th
+                    ));
+                    REORDERING.store(true, Ordering::Relaxed);
+                    SetWindowPos(hwnd, 0, 0, 0, tw, th, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+                    REORDERING.store(false, Ordering::Relaxed);
+                }
+                0
+            }
+            WM_DPICHANGED => {
+                let dpi = (wp & 0xFFFF) as i32;
+                let ns = (((dpi as i64 * 1000) / 96) as i32).clamp(1000, 3000);
+                crate::screen_off::logf(&format!("SETTINGS_DPICHANGED dpi={dpi} scale={ns}"));
+                relayout(ns);
+                0
+            }
+            WM_APP_RENORMALIZE => {
+                let ns = current_scale();
+                relayout(ns);
+                0
+            }
             WM_ERASEBKGND => 1,
             WM_PAINT => {
                 let mut ps: PaintStruct = std::mem::zeroed();
@@ -879,8 +1124,25 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
                 0
             }
             WM_LBUTTONDOWN => {
-                let x = (lp & 0xFFFF) as i16 as i32;
-                let y = ((lp >> 16) & 0xFFFF) as i16 as i32;
+                let px = (lp & 0xFFFF) as i16 as i32;
+                let py = ((lp >> 16) & 0xFFFF) as i16 as i32;
+                let s = SCALE.load(Ordering::Relaxed).max(1);
+                let x = ((px as i64 * 1000) / s as i64) as i32;
+                let y = ((py as i64 * 1000) / s as i64) as i32;
+                // 自绘标题条：右侧关闭/最小化，其余区域拖动窗口
+                if y < TOP {
+                    if x >= WIN_W - 52 {
+                        DestroyWindow(hwnd);
+                        return 0;
+                    }
+                    if x >= WIN_W - 100 {
+                        ShowWindow(hwnd, 6); // SW_MINIMIZE
+                        return 0;
+                    }
+                    ReleaseCapture();
+                    SendMessageW(hwnd, 0x00A1, 2, 0); // WM_NCLBUTTONDOWN / HTCAPTION
+                    return 0;
+                }
                 if x < NAV_W && y > TOP + 8 && y < WIN_H - BOTTOM {
                     let idx = ((y - TOP - 16) / 48) as usize;
                     if idx < NAV_ITEMS.len() {
@@ -941,6 +1203,12 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
             }
             WM_COMMAND => {
                 let id = wp & 0xFFFF;
+                let code = (wp >> 16) & 0xFFFF;
+                // code != 0 表示控件通知（如下拉框 CBN_SELCHANGE=1），
+                // 其低位会与按钮 ID 撞号，绝不能当成按钮点击处理
+                if code != 0 {
+                    return 0;
+                }
                 match id {
                     ID_SAVE => {
                         do_save();
@@ -987,47 +1255,67 @@ pub fn open() {
     let existing = current_hwnd();
     if existing != 0 && unsafe { IsWindow(existing) } != 0 {
         unsafe {
+            // 窗口可能被息屏切屏挪到了不存在的坐标上，先拉回当前主屏居中再显示，
+            // 否则用户点了图标却看不到窗口，以为程序坏了
+            let sw = GetSystemMetrics(0);
+            let sh = GetSystemMetrics(1);
+            let win_w = sc(WIN_W);
+            let win_h = sc(WIN_H);
+            let x = ((sw - win_w) / 2).max(0);
+            let y = ((sh - win_h) / 2).max(0);
+            SetWindowPos(existing, 0, x, y, 0, 0, 0x0001 | 0x0004); // SWP_NOSIZE | SWP_NOZORDER
             ShowWindow(existing, SW_SHOWNORMAL);
             SetForegroundWindow(existing);
+            crate::screen_off::logf(&format!("SETTINGS_FOCUS hwnd={existing} pos={x},{y}"));
         }
         return;
     }
     thread::spawn(|| unsafe {
         SetProcessDPIAware();
+        // 读主屏 DPI，布局与字体整体按比例放大，避免高 DPI 下露黑边、字太小
+        let dpi = {
+            let dc = GetDC(0);
+            let d = if dc != 0 { GetDeviceCaps(dc, 88) } else { 96 };
+            if dc != 0 {
+                ReleaseDC(0, dc);
+            }
+            if d <= 0 {
+                96
+            } else {
+                d
+            }
+        };
+        let scale = ((dpi as i64 * 1000) / 96) as i32;
+        SCALE.store(scale, Ordering::Relaxed);
         let inst = GetModuleHandleW(std::ptr::null());
         let class = wide("XikanSettingsWindow");
         let wc = WndClassW {
-            style: 0,
+            style: 0x00020000, // CS_DROPSHADOW：窗口投影
             lpfn_wnd_proc: Some(wnd_proc),
             cb_cls_extra: 0,
             cb_wnd_extra: 0,
             h_instance: inst,
-            h_icon: 0,
+            h_icon: crate::screen_off::app_icon(48),
             h_cursor: LoadCursorW(0, 32512 as *const u16),
-            h_br_background: 0,
+            h_br_background: CreateSolidBrush(CLR_WHITE),
             lpsz_menu_name: std::ptr::null(),
             lpsz_class_name: class.as_ptr(),
         };
         RegisterClassW(&wc);
         let title = wide("息看 设置");
-        let style = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
-        // 布局按客户区 940x640 算，外框尺寸交给系统补边框，避免底部按钮被裁
-        let mut frame = Rect {
-            left: 0,
-            top: 0,
-            right: WIN_W,
-            bottom: WIN_H,
-        };
-        AdjustWindowRectEx(&mut frame, style, 0, 0);
-        let win_w = frame.right - frame.left;
-        let win_h = frame.bottom - frame.top;
+        // 无系统标题栏：标题、最小化、关闭全部自绘，彻底不出现"未知程序"图标
+        let style = WS_POPUP | WS_CLIPCHILDREN;
+        let win_w = sc(WIN_W);
+        let win_h = sc(WIN_H);
         let sw = GetSystemMetrics(0);
         let sh = GetSystemMetrics(1);
         let x = ((sw - win_w) / 2).max(0);
         let y = ((sh - win_h) / 2).max(0);
-        crate::screen_off::logf(&format!("SETTINGS_CREATE pos={x},{y} size={win_w}x{win_h}"));
+        crate::screen_off::logf(&format!(
+            "SETTINGS_CREATE dpi={dpi} scale={scale} pos={x},{y} size={win_w}x{win_h}"
+        ));
         let hwnd = CreateWindowExW(
-            0,
+            0x00040000, // WS_EX_APPWINDOW：无边框也进任务栏
             class.as_ptr(),
             title.as_ptr(),
             style,
@@ -1044,7 +1332,41 @@ pub fn open() {
             crate::screen_off::logf(&format!("ERR settings CreateWindow 0x{:X}", GetLastError()));
             return;
         }
+        // 任务栏/Alt-Tab 用应用图标，不再显示未知程序图标
+        {
+            let big = crate::screen_off::app_icon(48);
+            if big != 0 {
+                unsafe { SendMessageW(hwnd, 0x0080, 1, big) }; // WM_SETICON / ICON_BIG
+            }
+            let small = crate::screen_off::app_icon(16);
+            if small != 0 {
+                unsafe { SendMessageW(hwnd, 0x0080, 0, small) }; // WM_SETICON / ICON_SMALL
+            }
+        }
+        // Win11 圆角 + 浅色边框；Win7/10 无此接口时自动跳过，保持直角
+        {
+            let lib = LoadLibraryW(wide("dwmapi.dll").as_ptr());
+            if lib != 0 {
+                let fp = GetProcAddress(lib, b"DwmSetWindowAttribute\0".as_ptr());
+                if fp != 0 {
+                    let dwm: unsafe extern "system" fn(isize, u32, *const c_void, u32) -> i32 =
+                        std::mem::transmute(fp);
+                    let round: i32 = 2; // DWMWCP_ROUND
+                    dwm(hwnd, 33, &round as *const i32 as *const c_void, 4);
+                    let light: i32 = 0; // 非深色模式
+                    dwm(hwnd, 20, &light as *const i32 as *const c_void, 4);
+                    let border: u32 = 0x00E9E9E9; // COLORREF 浅灰
+                    dwm(hwnd, 34, &border as *const u32 as *const c_void, 4);
+                }
+            }
+        }
         *hwnd_slot().lock().unwrap_or_else(|p| p.into_inner()) = hwnd;
+        {
+            let mut l = layout().lock().unwrap_or_else(|p| p.into_inner());
+            l.clear();
+            let mut m = font_map().lock().unwrap_or_else(|p| p.into_inner());
+            m.clear();
+        }
         let built = build_ui(hwnd, inst);
         {
             let mut g = ui().lock().unwrap_or_else(|p| p.into_inner());
@@ -1074,6 +1396,7 @@ pub fn open() {
             DeleteObject(u.brush_green);
             DeleteObject(u.pen_green);
             DeleteObject(u.pen_line);
+            DeleteObject(u.brush_line);
             DeleteObject(u.font_title);
             DeleteObject(u.font_body);
             DeleteObject(u.font_hint);

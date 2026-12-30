@@ -17,8 +17,18 @@ pub struct ScreenCapture {
 
 impl ScreenCapture {
     pub fn new(x: i32, y: i32, width: i32, height: i32) -> Result<Self, String> {
+        let force_gdi = std::env::var("XIKAN_FORCE_GDI")
+            .map(|v| v == "1")
+            .unwrap_or(false);
         let mut dxgi = None;
-        match DxgiCapture::new(x, y, width, height) {
+        if force_gdi {
+            eprintln!("[capture] XIKAN_FORCE_GDI=1, skip DXGI");
+        }
+        match if force_gdi {
+            Err("forced GDI".to_string())
+        } else {
+            DxgiCapture::new(x, y, width, height)
+        } {
             Ok(d) => {
                 if d.width() == width as usize && d.height() == height as usize {
                     eprintln!(

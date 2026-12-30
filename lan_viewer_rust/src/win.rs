@@ -232,6 +232,39 @@ pub fn is_protected_at_point(x: i32, y: i32) -> bool {
     }
 }
 
+/// 本程序（xikan.exe）自己的窗口：设置窗口、托盘窗口都算。
+/// 网页端开启远控后，点在自家窗口上不能当成“别人的息屏遮挡”挡掉。
+fn is_own_hwnd(hwnd: isize) -> bool {
+    if hwnd == 0 {
+        return false;
+    }
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+    pid != 0 && pid == std::process::id()
+}
+
+/// 远控输入用的保护判断：只拦第三方息屏/遮挡工具，放行自己进程的窗口
+fn is_protected_for_input(hwnd: isize) -> bool {
+    if hwnd == 0 || is_own_hwnd(hwnd) {
+        return false;
+    }
+    is_protected_hwnd(hwnd)
+}
+
+fn is_protected_at_point_for_input(x: i32, y: i32) -> bool {
+    unsafe {
+        let h = WindowFromPoint(Point { x, y });
+        if h == 0 {
+            return false;
+        }
+        if is_protected_for_input(h) {
+            return true;
+        }
+        let root = GetAncestor(h, 2);
+        root != 0 && is_protected_for_input(root)
+    }
+}
+
 unsafe extern "system" fn enum_proc(hwnd: isize, lparam: isize) -> i32 {
     let out = unsafe { &mut *(lparam as *mut Vec<WinInfo>) };
     unsafe {
@@ -527,6 +560,8 @@ fn get<'a>(q: &'a HashMap<String, String>, key: &str) -> &'a str {
 }
 
 pub fn do_input(query: &HashMap<String, String>) -> Result<(), String> {
+    // 远程网页注入的键鼠不能算物理唤醒，先打个标记，息屏期间的点亮轮询会跳过
+    crate::screen_off::note_synthetic_input();
     let op = get(query, "op");
     let mut target = get(query, "target").to_string();
     if target.is_empty() {
@@ -574,7 +609,7 @@ pub fn do_input(query: &HashMap<String, String>) -> Result<(), String> {
         let ny = get(query, "ny").parse::<f64>().unwrap_or(0.5).clamp(0.0, 1.0);
         let sx = rect.left + (nx * (rw - 1) as f64).round() as i32;
         let sy = rect.top + (ny * (rh - 1) as f64).round() as i32;
-        if is_protected_at_point(sx, sy) {
+        if is_protected_at_point_for_input(sx, sy) {
             return Err("protected screen-off area".to_string());
         }
         if hwnd != 0 {
@@ -604,7 +639,7 @@ pub fn do_input(query: &HashMap<String, String>) -> Result<(), String> {
     if op == "text" {
         if hwnd != 0 {
             force_foreground(hwnd);
-        } else if is_protected_hwnd(unsafe { GetForegroundWindow() }) {
+        } else if is_protected_for_input(unsafe { GetForegroundWindow() }) {
             return Err("protected foreground window".to_string());
         }
         let txt = get(query, "text");
@@ -633,7 +668,7 @@ pub fn do_input(query: &HashMap<String, String>) -> Result<(), String> {
     if op == "key" {
         if hwnd != 0 {
             force_foreground(hwnd);
-        } else if is_protected_hwnd(unsafe { GetForegroundWindow() }) {
+        } else if is_protected_for_input(unsafe { GetForegroundWindow() }) {
             return Err("protected foreground window".to_string());
         }
         let key = get(query, "key");

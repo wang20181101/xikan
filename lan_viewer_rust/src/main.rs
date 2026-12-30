@@ -7,6 +7,7 @@ mod fast_capture;
 mod screen_capture;
 mod screen_off;
 mod settings;
+mod vdd_edid;
 mod win;
 mod window_capture;
 
@@ -33,7 +34,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{broadcast, mpsc};
 use tokio_stream::wrappers::{BroadcastStream, ReceiverStream};
 
-pub const VERSION: &str = "v4.5.5-xikan";
+pub const VERSION: &str = "v4.6.5-xikan";
 
 #[derive(Clone, Copy)]
 struct QualityProfile {
@@ -1005,7 +1006,12 @@ async fn control_get(
                 || on.eq_ignore_ascii_case("true")
                 || on.eq_ignore_ascii_case("on");
             s.control.store(nv, Ordering::Relaxed);
-            eprintln!("[control] {}", if nv { "ON" } else { "OFF" });
+            // 网页端开关同时落盘，重启后保留；设置窗口保存时写同一份配置
+            if config::set_remote_input(nv) {
+                eprintln!("[control] {} (persisted)", if nv { "ON" } else { "OFF" });
+            } else {
+                eprintln!("[control] {} (persist failed)", if nv { "ON" } else { "OFF" });
+            }
         }
     }
     Json(json!({"ok": true, "control": s.control.load(Ordering::Relaxed)}))
@@ -1091,6 +1097,7 @@ async fn lan_only(
 
 #[tokio::main]
 async fn main() {
+    // 安装程序引导已完成基础配置；程序启动只读配置，不再弹首次向导
     config::ensure_file();
     let app_cfg = config::get();
     let mut port: u16 = app_cfg.port;
@@ -1153,15 +1160,44 @@ async fn main() {
     if let Some(code) = screen_off::handle_cli(&args) {
         std::process::exit(code);
     }
+    // --vdd-apply：管理员进程专用，写对齐 EDID 并重载虚拟显示设备后立即退出
+    if args.iter().any(|a| a == "--vdd-apply") {
+        match vdd_edid::apply_and_reload() {
+            Ok(msg) => {
+                eprintln!("[xikan] vdd apply ok: {msg}");
+                screen_off::logf(&format!("VDD_EDID APPLY_DONE {msg}"));
+            }
+            Err(err) => {
+                eprintln!("[xikan] vdd apply failed: {err}");
+                screen_off::logf(&format!("VDD_EDID APPLY_ERR {err}"));
+            }
+        }
+        std::process::exit(0);
+    }
+    // --vdd-align：普通权限入口（安装器装完调用）。已对齐直接返回；未对齐写盘并自我提权重载
+    if args.iter().any(|a| a == "--vdd-align") {
+        match vdd_edid::ensure_aligned(true) {
+            Ok(msg) => {
+                eprintln!("[xikan] vdd align ok: {msg}");
+                screen_off::logf(&format!("VDD_EDID ALIGN_DONE {msg}"));
+            }
+            Err(err) => {
+                eprintln!("[xikan] vdd align failed: {err}");
+                screen_off::logf(&format!("VDD_EDID ALIGN_ERR {err}"));
+            }
+        }
+        std::process::exit(0);
+    }
     let daemon_mode = args.iter().any(|a| a == "--daemon");
     let enable_screen_off = !args.iter().any(|a| a == "--no-screen-off");
-    let want_settings = app_cfg.open_settings_on_launch || args.iter().any(|a| a == "--settings");
+    let want_settings = app_cfg.open_settings_on_launch
+        || args.iter().any(|a| a == "--settings");
     if enable_screen_off && !daemon_mode && screen_off::is_running() {
-        // 已在运行：不再起第二个服务，需要设置时把在跑那一个的设置窗口调到前台
-        if want_settings {
-            screen_off::request_open_settings();
-        }
-        eprintln!("[xikan] already running; tray icon is in the notification area");
+        // 已在运行：再次双击图标一律视为"打开设置窗口"，不再受"启动时打开设置"开关影响
+        // （那个开关只决定首次启动要不要自动弹设置，不该让用户点了图标却没反应）
+        let ok = screen_off::request_open_settings();
+        screen_off::logf(&format!("SECOND_LAUNCH open_settings={}", if ok { "True" } else { "False" }));
+        eprintln!("[xikan] already running; settings window requested");
         return;
     }
     let (tx_screen, _) = broadcast::channel::<Arc<Frame>>(8);
@@ -1199,6 +1235,11 @@ async fn main() {
     });
     start_capture(state.clone());
     audio::start_audio_capture(audio);
+    // 虚拟屏 EDID 自适应：后台延迟执行，避免和启动抢显示设备
+    std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_secs(5));
+        let _ = vdd_edid::ensure_aligned(true);
+    });
     let app = Router::new()
         .route("/", get(index))
         .route("/index.html", get(index))
@@ -1233,7 +1274,7 @@ async fn main() {
             eprintln!("[xikan] tray ready: right-click the XK icon for menu, {label} to screen off");
         }
         if want_settings {
-            std::thread::spawn(|| {
+            std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_millis(500));
                 settings::open();
             });

@@ -73,7 +73,7 @@ pub struct Config {
     pub allow_remote_input: bool,
     /// 息屏快捷键
     pub hotkey: Hotkey,
-    /// 息屏后允许物理键鼠唤醒
+    /// 息屏后允许鼠标等物理输入唤醒（默认关：只允许键盘唤醒）
     pub allow_physical_wake: bool,
     /// 点亮屏幕后需要登录（默认否：直接回到桌面）
     pub require_login_on_wake: bool,
@@ -85,12 +85,14 @@ impl Default for Config {
     fn default() -> Self {
         Config {
             autostart: false,
-            open_settings_on_launch: false,
+            open_settings_on_launch: true,
             port: 9000,
             quality: 1,
-            allow_remote_input: false,
+            // 默认放开：网页端可自由开启/关闭键鼠控制，选择自动落盘
+            allow_remote_input: true,
             hotkey: Hotkey::default(),
-            allow_physical_wake: true,
+            // 默认关：息屏后只有键盘能唤醒；勾选后才允许鼠标、电源键、开盖等方式唤醒
+            allow_physical_wake: false,
             require_login_on_wake: false,
             shadow_logoff: true,
         }
@@ -138,7 +140,9 @@ fn store() -> &'static Mutex<Config> {
 fn load_from_disk() -> Config {
     let path = config_path();
     let mut cfg = match std::fs::read_to_string(&path) {
-        Ok(text) => serde_json::from_str::<Config>(&text).unwrap_or_default(),
+        // 安装程序写出的文件可能带 UTF-8 BOM，先去掉再解析
+        Ok(text) => serde_json::from_str::<Config>(text.trim_start_matches('\u{feff}'))
+            .unwrap_or_default(),
         Err(_) => Config::default(),
     };
     cfg.sanitize();
@@ -172,6 +176,17 @@ pub fn ensure_file() {
     if !config_path().exists() {
         let _ = set(Config::default());
     }
+}
+
+/// 网页端手动开启/关闭键鼠控制时，把结果持久化到配置，重启后保留。
+/// 返回 false 表示写文件失败（内存开关仍已生效）。
+pub fn set_remote_input(on: bool) -> bool {
+    let mut cfg = get();
+    if cfg.allow_remote_input == on {
+        return true;
+    }
+    cfg.allow_remote_input = on;
+    set(cfg)
 }
 
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";

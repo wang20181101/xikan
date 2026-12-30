@@ -8,7 +8,7 @@
 use std::collections::HashSet;
 use std::ffi::c_void;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -143,6 +143,13 @@ struct RawInputHeader {
     w_param: usize,
 }
 
+/// 系统最后一次输入时间（鼠标、键盘、触摸板都会刷新）
+#[repr(C)]
+struct LastInputInfo {
+    cb_size: u32,
+    dw_time: u32,
+}
+
 #[repr(C)]
 struct ProcessEntry32W {
     dw_size: u32,
@@ -244,6 +251,8 @@ unsafe extern "system" {
     fn PostMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> i32;
     fn DestroyWindow(hwnd: isize) -> i32;
     fn FindWindowW(class: *const u16, title: *const u16) -> isize;
+    fn EnumWindows(cb: Option<unsafe extern "system" fn(isize, isize) -> i32>, lparam: isize) -> i32;
+    fn GetClassNameW(hwnd: isize, buf: *mut u16, n: i32) -> i32;
     fn LockWorkStation() -> i32;
     fn RegisterHotKey(hwnd: isize, id: i32, mods: u32, vk: u32) -> i32;
     fn UnregisterHotKey(hwnd: isize, id: i32) -> i32;
@@ -261,6 +270,7 @@ unsafe extern "system" {
         size: *mut u32,
     ) -> u32;
     fn RegisterRawInputDevices(devs: *const RawInputDevice, count: u32, size: u32) -> i32;
+    fn GetLastInputInfo(info: *mut LastInputInfo) -> i32;
     fn LoadImageW(
         instance: isize,
         name: *const u16,
@@ -935,6 +945,10 @@ fn session_guard_logoff() {
 // ---------------- Engine plumbing ----------------
 
 static IS_OFF: AtomicBool = AtomicBool::new(false);
+/// 息屏完成时刻（毫秒）。热键自身的松键、鼠标残留会落在这段窗口内，
+/// 不设冷却就会出现"按一下热键，屏幕刚熄又被自己的松键点亮"，看着像没熄屏。
+static OFF_DONE_MS: AtomicU64 = AtomicU64::new(0);
+const OFF_GRACE_MS: u64 = 2500;
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static PORT: AtomicU16 = AtomicU16::new(9000);
 static WORKER_SIGNAL: AtomicIsize = AtomicIsize::new(0);
@@ -1386,8 +1400,10 @@ impl Engine {
         IS_OFF.store(true, Ordering::Relaxed);
         self.last_off_topology = off_active;
         self.watchdog_tick = 0;
+        OFF_DONE_MS.store(now_ms(), Ordering::Relaxed);
         logf("OFF_OK");
         trim_working_set();
+        spawn_physical_wake_poll();
     }
 
     fn watchdog(&mut self) {
@@ -1448,6 +1464,9 @@ impl Engine {
             if has_physical {
                 logf(&format!("WAKE_OK {} displays={}", describe_topology(&active), describe_displays()));
                 IS_OFF.store(false, Ordering::Relaxed);
+                // 显示器拓扑恢复后校正设置窗口几何：息屏期间虚拟显示器把主屏 DPI 拉回 96，
+                // 系统会按比例把设置窗口缩小，不纠正就会出现勾选框、保存按钮跑到窗口外
+                crate::settings::renormalize();
                 if config::get().require_login_on_wake {
                     let ok = unsafe { LockWorkStation() };
                     logf(&format!(
@@ -1465,6 +1484,77 @@ impl Engine {
             logf(&format!("ERR wake restore failed err={err}"));
         }
     }
+}
+
+/// 系统最后一次输入的时间戳（毫秒，开机计时），失败返回 0
+fn last_input_tick() -> u32 {
+    unsafe {
+        let mut lii = LastInputInfo {
+            cb_size: std::mem::size_of::<LastInputInfo>() as u32,
+            dw_time: 0,
+        };
+        if GetLastInputInfo(&mut lii) != 0 {
+            lii.dw_time
+        } else {
+            0
+        }
+    }
+}
+
+/// 最近一次"程序自己注入"的输入时间（毫秒）。远程网页发来的键鼠走 SendInput 注入，
+/// 也会刷新 GetLastInputInfo，如果不排除掉，手机上一滑就把屏幕点亮了。
+static SYNTHETIC_AT_MS: AtomicU64 = AtomicU64::new(0);
+
+const SYNTHETIC_GRACE_MS: u64 = 1800;
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// 远程/程序注入键鼠前调用：告诉物理唤醒轮询"这段输入不是人动的"。
+pub fn note_synthetic_input() {
+    SYNTHETIC_AT_MS.store(now_ms(), Ordering::Relaxed);
+}
+
+fn synthetic_recent() -> bool {
+    let at = SYNTHETIC_AT_MS.load(Ordering::Relaxed);
+    at != 0 && now_ms().saturating_sub(at) < SYNTHETIC_GRACE_MS
+}
+
+/// 勾选"允许鼠标、电源键、开盖等方式唤醒"后，息屏期间轮询系统最后输入时间。
+/// 鼠标移动、触摸板、任意按键都会刷新这个时间戳，比 RAW INPUT 更可靠
+/// （RAW INPUT 对注入输入与部分 HID 设备不上报，实测笔记本电脑上收不到鼠标消息）。
+fn spawn_physical_wake_poll() {
+    if !config::get().allow_physical_wake {
+        return;
+    }
+    thread::spawn(|| {
+        // 息屏瞬间按键/鼠标残留不算唤醒，与 RAW INPUT 的冷却窗口保持一致
+        thread::sleep(Duration::from_millis(OFF_GRACE_MS));
+        if !IS_OFF.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut last = last_input_tick();
+        logf(&format!("PHYS_WAKE_POLL start tick={last}"));
+        while IS_OFF.load(Ordering::Relaxed) {
+            thread::sleep(Duration::from_millis(200));
+            let t = last_input_tick();
+            // 远程网页注入的键鼠不算物理唤醒：同步基准后继续，不点亮屏幕
+            if synthetic_recent() {
+                last = if t == 0 { last } else { t };
+                continue;
+            }
+            if t != 0 && t != last {
+                logf(&format!("PHYS_WAKE_POLL hit tick {last}->{t}"));
+                request_wake("physical-input-poll");
+                return;
+            }
+            last = if t == 0 { last } else { t };
+        }
+    });
 }
 
 fn worker_thread() {
@@ -1675,6 +1765,20 @@ fn load_tray_icon() -> isize {
     }
 }
 
+/// 应用图标（窗口标题栏/任务栏/Alt-Tab 用）；找不到图标文件时返回 0，由系统兜底
+pub fn app_icon(px: i32) -> isize {
+    unsafe {
+        if let Some(p) = tray_icon_path() {
+            let wp = wide(&p);
+            let h = LoadImageW(0, wp.as_ptr(), 1, px, px, 0x10);
+            if h != 0 {
+                return h;
+            }
+        }
+        0
+    }
+}
+
 fn tray_notify_add(hwnd: isize) {
     unsafe {
         let icon = load_tray_icon();
@@ -1761,12 +1865,32 @@ pub fn reload_hotkey() {
 pub fn request_open_settings() -> bool {
     unsafe {
         let cls = wide("XikanTrayWindowClass");
-        let h = FindWindowW(cls.as_ptr(), std::ptr::null());
+        let mut h = FindWindowW(cls.as_ptr(), std::ptr::null());
         if h == 0 {
+            // FindWindow 对标题匹配很挑，兜底按类名遍历顶层窗口
+            let mut found: isize = 0;
+            EnumWindows(Some(find_tray_cb), &mut found as *mut isize as isize);
+            h = found;
+        }
+        if h == 0 {
+            logf("OPEN_SETTINGS tray-window-not-found");
             return false;
         }
         PostMessageW(h, WM_APP_OPEN_SETTINGS, 0, 0) != 0
     }
+}
+
+unsafe extern "system" fn find_tray_cb(hwnd: isize, lparam: isize) -> i32 {
+    let mut buf = [0u16; 96];
+    let n = GetClassNameW(hwnd, buf.as_mut_ptr(), 96);
+    if n > 0 {
+        let name = String::from_utf16_lossy(&buf[..n as usize]);
+        if name == "XikanTrayWindowClass" {
+            *(lparam as *mut isize) = hwnd;
+            return 0;
+        }
+    }
+    1
 }
 
 fn show_tray_menu(hwnd: isize) {
@@ -1830,9 +1954,31 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wparam: usize, lparam:
                         }
                     }
                 }
-                if IS_OFF.load(Ordering::Relaxed) && !blocked && config::get().allow_physical_wake {
-                    logf(&format!("RAW_WAKE_INPUT '{}'", name));
-                    request_wake(&format!("physical-raw-input '{}'", name));
+                if IS_OFF.load(Ordering::Relaxed) && !blocked {
+                    // 息屏瞬间的残留输入（热键松键、鼠标微动）不算唤醒，否则屏幕刚熄就亮回来
+                    let since_off = now_ms().saturating_sub(OFF_DONE_MS.load(Ordering::Relaxed));
+                    if since_off < OFF_GRACE_MS {
+                        logf(&format!(
+                            "RAW_WAKE_COOLDOWN '{}' type={} since_off={}ms",
+                            name, hdr.dw_type, since_off
+                        ));
+                        return DefWindowProcW(hwnd, msg, wparam, lparam);
+                    }
+                    // dw_type: 1=键盘 2=鼠标；键盘始终可唤醒，鼠标与其他输入需勾选"允许物理键鼠唤醒"
+                    let is_keyboard = hdr.dw_type == 1;
+                    let allowed = is_keyboard || config::get().allow_physical_wake;
+                    if allowed {
+                        logf(&format!(
+                            "RAW_WAKE_INPUT '{}' type={} keyboard={}",
+                            name, hdr.dw_type, is_keyboard
+                        ));
+                        request_wake(&format!("physical-raw-input '{}'", name));
+                    } else {
+                        logf(&format!(
+                            "RAW_WAKE_IGNORED '{}' type={}（未允许鼠标唤醒）",
+                            name, hdr.dw_type
+                        ));
+                    }
                 }
             }
             return DefWindowProcW(hwnd, msg, wparam, lparam);
@@ -1854,7 +2000,9 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wparam: usize, lparam:
         if msg == WM_TRAY {
             let ev = (lparam & 0xFFFF) as u32;
             if ev == WM_LBUTTONUP {
-                request_toggle();
+                // 托盘左键直接打开设置窗口；息屏走热键或右键菜单
+                logf("TRAY_LEFT_CLICK open-settings");
+                crate::settings::open();
             } else if ev == WM_RBUTTONUP {
                 show_tray_menu(hwnd);
             }

@@ -2,10 +2,10 @@
 
 **Windows 局域网看屏 + 一键息屏一体工具**：Rust 实现，手机浏览器直接看电脑画面，默认只读，勾选“启用远控”后才模拟键鼠。息屏和看屏已整合到同一个程序 `xikan.exe`，右下角蓝色 **XK** 托盘图标，左键息屏/唤醒，右键菜单。
 
-当前版本：**v4.5.5-xikan**
+当前版本：**v4.6.5-xikan**
 
 - 项目地址：<https://github.com/wang20181101/xikan>
-- 发布包下载（Windows x64）：<https://github.com/wang20181101/xikan/releases/latest>（下载 `xikan_v4.5.5-windows-x64.zip`，解压后双击 `deploy.bat`）
+- 安装包下载（Windows x64）：<https://github.com/wang20181101/xikan/releases/latest>（下载 `息看安装程序-v4.6.5.exe`，双击安装，向导里可沿用已有配置）
 
 ## 息屏前置：独立虚拟显示驱动
 
@@ -182,6 +182,14 @@ cargo build --release
 
 产物为 `lan_viewer_rust\target\release\xikan.exe`。仓库根目录的 `deploy.ps1` 会优先找根目录或 `lan_viewer_rust\target\release\` 下的 `xikan.exe`。
 
+打安装包需要 Inno Setup 6，在仓库根目录执行（`xikan-setup.iss` 期望 exe 在 `target\release\`、中文语言文件在同目录）：
+
+```powershell
+ISCC.exe xikan-setup.iss
+```
+
+产物为 `dist\息看安装程序-v4.6.5.exe`。
+
 ## 文件说明
 
 | 文件 | 说明 |
@@ -196,9 +204,18 @@ cargo build --release
 | `lan_viewer_rust/src/screen_off.rs` | 息屏守护、托盘、独立虚拟屏拓扑切换、分辨率自适应、raw input、热键 |
 | `lan_viewer_rust/src/win.rs` | 窗口枚举、cloaked 过滤、远控输入保护 |
 | `lan_viewer_rust/assets/xikan.ico` | 蓝色 XK 图标 |
+| `lan_viewer_rust/src/settings.rs` | 原生设置窗口（五页配置、DPI 缩放、窗口重开居中） |
+| `lan_viewer_rust/src/vdd_edid.rs` | 按主屏 DPI 反算虚拟屏 EDID 物理尺寸，切屏前后缩放一致 |
+| `lan_viewer_rust/build.rs` | 内嵌 ico 资源，任务栏与窗口图标不为空 |
+| `xikan-setup.iss` | Inno Setup 安装程序脚本（中文向导、配置沿用、增量升级） |
+| `ChineseSimplified.isl` | Inno Setup 简体中文语言文件，编译安装包时随 `xikan-setup.iss` 一起用 |
+| `使用说明.txt` | 装机后随包附带的操作说明 |
 
 ## 版本记录
 
+- **v4.6.5-xikan**：修复「设置窗口关掉后再也打不开」——程序已在运行时重复双击一律打开设置窗口，不再受 `open_settings_on_launch` 影响，并补托盘窗口类名兜底查找、重开时拉回当前主屏居中；修复「按了息屏屏幕不熄、刚熄又亮回来」——热键松键与鼠标微动等息屏瞬间残留输入会立刻点亮屏幕，新增 2.5 秒冷静期（`OFF_GRACE_MS`），raw input 与 `GetLastInputInfo` 轮询两条唤醒路径同时生效；修复静默升级会把 `config.json` 按默认值重写——配置沿用判定移到 `InitializeWizard` 末尾，静默安装同样保留原配置（实测 SHA256 装前装后一致）。
+- **v4.6.4-xikan**：安装程序 `[Run]` 改为调用 `--vdd-align` 普通权限入口，由程序自我提权完成虚拟屏对齐（`PrivilegesRequired=lowest` 下直接调提权接口会静默失败且不留日志）；远程注入键鼠加时间戳抑制窗口，手机端操作不再点亮本机屏幕。
+- **v4.6.3-xikan**：虚拟屏 EDID 的物理尺寸按主屏分辨率与缩放比例反算并写入 `user_edid.bin`，息屏切到虚拟屏后缩放比例与主屏一致，整块桌面不再被放大或缩小、设置窗口不变形；换显示器或换机器启动时自动重新对齐。
 - **v4.5.5-xikan**：新增客户端式原生设置窗口（纯 Win32 自绘，不弹网页），五页：常规（开机自启、双击打开设置、打开目录）、息屏（快捷键可改并即时重注册、物理唤醒开关、**点亮屏幕后是否需要登录**，默认不需要、直接回桌面）、看屏（画质、键鼠控制、端口）、安全（影子会话登出、打开日志）、关于；配置落盘 `config.json`，旧配置文件缺字段自动补默认值；托盘右键新增「设置…」，已在运行时重复双击改为打开设置窗口；保存结果写底部状态行不弹模态框。
 - **v4.5.3-xikan**：双击图标改为只出托盘、不再自动弹网页（看屏页用托盘菜单或 `--open`）；修复托盘「退出息看」只移除图标、进程与 9000 端口仍残留、导致再启动后 Ctrl+Alt+Q 失效的问题，改为先恢复屏幕再彻底退出；已在运行时重复双击改为静默提示，不再打开浏览器。
 
